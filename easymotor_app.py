@@ -459,6 +459,7 @@ class EasyMotorApp(tk.Tk):
         self.can_node_change_pending: tuple[int, int] | None = None
         self.can_node_change_generation = 0
         self.can_stop_not_before = 0.0
+        self.can_fault_latched = False
         self.mci_state: int | None = None
         self.start_waiting = False
         self.start_deadline = 0.0
@@ -1605,6 +1606,7 @@ class EasyMotorApp(tk.Tk):
         self.can_transport = transport
         self.connected = True
         self.active_interface = "can"
+        self.can_fault_latched = False
         self.mci_state = None
         self.can_uid = None
         self.rotor_alignment_valid = None
@@ -1696,6 +1698,7 @@ class EasyMotorApp(tk.Tk):
         self.can_uid = None
         self.rotor_alignment_valid = None
         self.mit_bench_panel.set_alignment_valid(None)
+        self.can_fault_latched = False
         self.mci_state = None
         self.can_device_var.set("CAN ID: detecting...")
         self._append_log(
@@ -1784,6 +1787,7 @@ class EasyMotorApp(tk.Tk):
         self._rt_last_adc = None
         self.freq_var.set("PWM/FOC: 未知")
         self.connection_var.set(tr(self.language_var.get(), "not_connected"))
+        self.can_fault_latched = False
         self.mci_state = None
         self.state_var.set("MCI: 未知")
         self.can_feedback_var.set("CAN Type 2 反馈：尚未收到")
@@ -2111,7 +2115,14 @@ class EasyMotorApp(tk.Tk):
             if now - self.can_last_feedback_log_time >= 0.25:
                 self.can_last_feedback_log_time = now
                 self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
-            if feedback.mode == MODE_RESET:
+            # Preserve the pre-fault RUN state: latching the fault replaces it
+            # before the stop decision. A MOTOR feedback itself also indicates
+            # activity even when no earlier RUN feedback was received.
+            motor_was_active = self._motor_activity_active() or feedback.mode == MODE_MOTOR
+            self._apply_can_motor_state(feedback.mode, feedback.faults)
+            if self.mci_state == 10:
+                pass
+            elif feedback.mode == MODE_RESET:
                 self.mci_state = 0
                 if (
                     not self.start_waiting
@@ -2161,7 +2172,7 @@ class EasyMotorApp(tk.Tk):
                 f"pos={feedback.position_rad:.4f} rad vel={feedback.velocity_rad_s:.4f} rad/s"
             )
             self._render_can_feedback()
-            if feedback.faults and self._motor_activity_active() and not self.stop_pending:
+            if feedback.faults and motor_was_active and not self.stop_pending:
                 self._append_log("error", "CAN feedback reported a fault; requesting stop.\n", "can")
                 self.stop_motor()
             self._update_control_state()
@@ -2169,22 +2180,42 @@ class EasyMotorApp(tk.Tk):
         self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
         fault = parse_fault_report(frame)
         if fault is not None:
+            motor_was_active = self._motor_activity_active()
+            if fault.fault:
+                self.can_fault_latched = True
+                self.mci_state = 10
             self._append_log(
                 "error" if fault.fault else "event",
                 f"CAN fault=0x{fault.fault:08X} warning=0x{fault.warning:08X}\n",
             )
-            if fault.fault and self._motor_activity_active() and not self.stop_pending:
+            if fault.fault and motor_was_active and not self.stop_pending:
                 self.stop_motor()
+            if fault.fault:
+                self._update_control_state()
+
+    def _apply_can_motor_state(self, mode: int, faults: int) -> None:
+        # RESET describes the protocol mode, not an assertion of healthy IDLE.
+        self.can_fault_latched = bool(faults) or self.__dict__.get("can_fault_latched", False)
+        self.mci_state = 10 if self.can_fault_latched else {
+            MODE_RESET: 0, MODE_CALIBRATING: 2, MODE_MOTOR: 6
+        }.get(mode)
 
     def _parse_status_line(self, line: str) -> None:
+        if "STM32G564REZ3 boot" in line:
+            self.can_fault_latched = False
+            self.mci_state = None
         if self.telemetry_model.parse_line(line):
             self.cpu_load_var.set(self._format_cpu_load())
             self.encoder_models_var.set(self._format_encoder_models())
 
-        match = re.search(r"(?:TORQUE_CMD.*|\bRT\b.*)\bmci=(\d+)", line)
+        match = re.search(r"(?:TORQUE_CMD.*|\bRT\b.*|\bFAULT_ALIVE\b.*)\bmci=(\d+)", line)
         if match:
             previous_mci_state = self.mci_state
             self.mci_state = int(match.group(1))
+            if self.mci_state in (10, 11):
+                self.can_fault_latched = True
+            elif self.__dict__.get("can_fault_latched", False):
+                self.mci_state = 10
             name = MCI_NAMES.get(self.mci_state, "其他")
             self.state_var.set(f"MCI: {self.mci_state} ({name})")
             self.rs485_state_var.set(f"RS485 MCI: {self.mci_state} ({name})")
@@ -3488,6 +3519,7 @@ class EasyMotorApp(tk.Tk):
         self.can_node_change_pending = (old_id, node_id)
         old_uid = self.can_uid
         self.can_uid = None
+        self.can_fault_latched = False
         self.mci_state = None
         self.can_device_var.set(
             f"CAN ID: verifying {old_id} -> {node_id}..."
@@ -3585,6 +3617,12 @@ class EasyMotorApp(tk.Tk):
 
     def _stop_retry_tick(self) -> None:
         if not self.stop_pending:
+            return
+        if self.mci_state in (10, 11) or self.__dict__.get("can_fault_latched", False):
+            self.stop_pending = False
+            self._append_log("error", "Motor fault latched; IDLE not confirmed. Reset required.\n")
+            self._operation_log("error", "Fault latched; reset required.\n")
+            self._update_control_state()
             return
         if self.mci_state == 0 and time.monotonic() >= self.can_stop_not_before:
             self.stop_pending = False

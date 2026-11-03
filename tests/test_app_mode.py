@@ -1,10 +1,11 @@
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from easymotor_app import EasyMotorApp
-from easymotor.protocols.can_motor import MitCommand
+from easymotor_app import DemoPhase, EasyMotorApp
+from easymotor.protocols.can_motor import CanFrame, MitCommand, make_id
 
 
 class _InterfaceSelection:
@@ -39,6 +40,88 @@ class _DebugSerial:
 
 
 class AppModeInterfaceTests(unittest.TestCase):
+    def _fault_receive_app(self, state=6):
+        app = object.__new__(EasyMotorApp)
+        app.can_parameter_panel = SimpleNamespace(handle_frame=lambda _frame: False)
+        app.mci_state = state
+        app.can_fault_latched = False
+        app.start_waiting = False
+        app.pulse_active = False
+        app.continuous_active = False
+        app.motion_command_active = False
+        app.stop_pending = False
+        app.demo_service = SimpleNamespace(phase=DemoPhase.IDLE)
+        app.motor_temperature_c = None
+        app.mit_bench_panel = SimpleNamespace(update_feedback=lambda _feedback: None)
+        app._render_temperature_text = lambda: None
+        app.can_last_feedback_log_time = 0.0
+        app._append_log = Mock()
+        app.interactive_demo = None
+        app.state_var = Mock()
+        app._render_can_feedback = lambda: None
+        app.stop_motor = Mock()
+        app._update_control_state = Mock()
+        return app
+
+    def test_fault_frames_stop_a_motor_that_was_running(self):
+        feedback_payload = bytes.fromhex("80 00 80 00 80 00 00 FA")
+        frames = (
+            CanFrame(make_id(2, 0x027F, 0xFD), feedback_payload),
+            CanFrame(make_id(2, 0x827F, 0xFD), feedback_payload),
+            CanFrame(make_id(21, 0x007F, 0xFD), bytes.fromhex("02 00 00 00 00 00 00 00")),
+        )
+        for frame in frames:
+            with self.subTest(frame=frame):
+                app = self._fault_receive_app()
+                app._handle_can_frame(frame)
+                self.assertEqual(app.mci_state, 10)
+                self.assertTrue(app.can_fault_latched)
+                app.stop_motor.assert_called_once_with()
+                app._update_control_state.assert_called()
+
+    def test_first_motor_feedback_with_fault_also_requests_stop(self):
+        app = self._fault_receive_app(state=None)
+        frame = CanFrame(make_id(2, 0x827F, 0xFD), bytes.fromhex("80 00 80 00 80 00 00 FA"))
+        app._handle_can_frame(frame)
+        app.stop_motor.assert_called_once_with()
+
+    def test_serial_status_cannot_override_latched_fault(self):
+        app = self._fault_receive_app()
+        app.telemetry_model = SimpleNamespace(parse_line=lambda _line: False)
+        app.rs485_state_var = Mock()
+        app.eangle_pending = False
+        app._parse_status_line("FAULT_ALIVE mci=10")
+        for state in (0, 2, 6):
+            with self.subTest(state=state):
+                app._parse_status_line(f"RT mci={state}")
+                self.assertEqual(app.mci_state, 10)
+                self.assertTrue(app.can_fault_latched)
+        app._parse_status_line("FAULT_ALIVE mci=11")
+        self.assertEqual(app.mci_state, 11)
+
+    def test_faulted_reset_mode_does_not_confirm_idle(self):
+        app = object.__new__(EasyMotorApp)
+        app._apply_can_motor_state(0, 2)
+        self.assertEqual(app.mci_state, 10)
+        app._apply_can_motor_state(0, 0)
+        self.assertEqual(app.mci_state, 10)
+        app.stop_pending = True
+        messages = []
+        app._append_log = lambda *args: messages.append(str(args))
+        app._operation_log = lambda *args: messages.append(str(args))
+        app._update_control_state = lambda: None
+        app._restore_mit_mode_after_demo = lambda: self.fail("must not restore mode during fault")
+        app._stop_retry_tick()
+        self.assertFalse(app.stop_pending)
+        self.assertTrue(any("reset required" in m.lower() for m in messages))
+        self.assertFalse(any("Stop confirmed; IDLE" in m for m in messages))
+
+    def test_healthy_can_modes(self):
+        app = object.__new__(EasyMotorApp)
+        for mode, state in ((0, 0), (1, 2), (2, 6)):
+            app._apply_can_motor_state(mode, 0)
+            self.assertEqual(app.mci_state, state)
+
     def test_confirmed_stop_immediately_refreshes_demo_state(self):
         app = object.__new__(EasyMotorApp)
         app.stop_pending = True
