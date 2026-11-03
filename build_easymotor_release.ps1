@@ -45,20 +45,32 @@ function Assert-FileExists {
     }
 }
 
+function Test-PythonCandidate {
+    param([string]$Executable, [string[]]$Prefix = @())
+    try {
+        & $Executable @Prefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Find-Python {
     $venvPython = Join-Path $scriptDir ".venv\Scripts\python.exe"
-    if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
+    if ((Test-Path -LiteralPath $venvPython -PathType Leaf) -and
+        (Test-PythonCandidate $venvPython)) {
         return @{ Exe = $venvPython; Prefix = @() }
     }
-    $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
-    if ($null -ne $pythonCommand) {
-        return @{ Exe = $pythonCommand.Source; Prefix = @() }
-    }
     $launcherCommand = Get-Command py.exe -ErrorAction SilentlyContinue
-    if ($null -ne $launcherCommand) {
+    if ($null -ne $launcherCommand -and (Test-PythonCandidate $launcherCommand.Source @("-3"))) {
         return @{ Exe = $launcherCommand.Source; Prefix = @("-3") }
     }
-    throw "Python 3.10 or newer was not found. Install Python and enable Tcl/Tk."
+    $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($null -ne $pythonCommand -and (Test-PythonCandidate $pythonCommand.Source)) {
+        return @{ Exe = $pythonCommand.Source; Prefix = @() }
+    }
+    throw "A working Python 3.10 or newer was not found. Install Python with Tcl/Tk or repair the project .venv."
 }
 
 function Invoke-Python {
@@ -158,6 +170,12 @@ try {
         '^(arm64|aarch64)$' { "arm64"; break }
         '^(x86|i[3-6]86)$' { "x86"; break }
         default { $machine }
+    }
+    $pythonBits = Invoke-PythonCapture @(
+        "-c", "import struct; print(struct.calcsize('P') * 8)"
+    )
+    if ($archLabel -ne "x64" -or $pythonBits -ne "64") {
+        throw "The supported Windows release requires an x64 Python interpreter (machine=$machine, bits=$pythonBits)."
     }
     $artifactStem = "{0}_v{1}_win-{2}" -f $Name, $Version, $archLabel
 

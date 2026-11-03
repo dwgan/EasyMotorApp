@@ -1,7 +1,7 @@
 """EasyMotor CAN demonstration and engineering diagnostics application.
 
-Motion control uses the validated CAN Type 3/1/4 path. UART5 is an optional,
-read-only engineering channel for status, logs, and waveform samples. The
+Normal motion uses the validated CAN Type 3/1/4 path. UART5 also supports a
+restricted encoder commissioning mode, status, logs, and waveform samples. The
 firmware remains the authority for limits, watchdogs, state transitions, and
 faults.
 """
@@ -134,7 +134,15 @@ ENGINEER_TEXT_EN = {
     "CAN 运动接口": "CAN Motion Interface",
     "RS485 Debug 接口": "RS485 Debug Interface",
     "电机与安全状态": "Motor and Safety Status",
-    "运动只由 CAN Control 发起；RS485 Debug 只读取内部状态和波形。": "Motion is initiated only from CAN Control; RS485 Debug only reads internal status and waveforms.",
+    "正常运动使用 CAN；RS485 可执行受限的编码器调试。": "Normal motion uses CAN; RS485 can run restricted encoder diagnostics.",
+    "开环调试（电机轴 rpm）": "Open-loop diagnostics (motor rpm)",
+    "开始调试": "Start diagnostics",
+    "停止调试": "Stop diagnostics",
+    "打印转子机械角度": "Print rotor mechanical angle",
+    "编码器调试窗口": "Encoder Diagnostics",
+    "打开编码器调试窗口": "Open Encoder Diagnostics",
+    "打印编码器角度": "Stream encoder angles",
+    "清除波形": "Clear waveform",
     "USB-CAN 串口": "USB-CAN COM Port",
     "检测 CAN ID": "Detect CAN ID",
     "新 CAN ID": "New CAN ID",
@@ -474,6 +482,21 @@ class EasyMotorApp(tk.Tk):
         self.pulse_deadline = 0.0
         self.stop_pending = False
         self.stop_attempts = 0
+        self.encoder_debug_active = False
+        self.encoder_debug_faulted = False
+        self.encoder_debug_printing = False
+        self.encoder_debug_stopping = False
+        self.encoder_debug_awaiting_start = False
+        self.encoder_debug_owned = False
+        self.encoder_debug_supported = None
+        self.encoder_debug_sync_mode: str | None = None
+        self.encoder_debug_query_generation = 0
+        self.encoder_debug_query_token = int(time.monotonic_ns() % 2_000_000_000) + 1
+        self.encoder_debug_expected_token = 0
+        self.encoder_debug_keepalive_generation = 0
+        self.encoder_debug_start_generation = 0
+        self.encoder_debug_print_generation = 0
+        self.encoder_debug_last_angle_time = 0.0
 
         self.eangle_pending = False
         self.eangle_bins: list[tuple[int, ...]] = []
@@ -517,6 +540,12 @@ class EasyMotorApp(tk.Tk):
         self.health_var = localized_var("编码器/实时健康: 未知")
         self.cpu_load_var = localized_var("CPU real-time load: unknown")
         self.encoder_models_var = localized_var("Encoder models: unknown")
+        self.encoder_debug_speed_var = tk.StringVar(value="1.0")
+        self.encoder_debug_print_var = tk.BooleanVar(value=False)
+        self.encoder_debug_state_var = localized_var("编码器调试: 空闲")
+        self.encoder_debug_angle_var = localized_var("转子机械角度: --")
+        self.encoder_debug_virtual_var = localized_var("虚拟电角度: --")
+        self.encoder_debug_electrical_var = localized_var("编码器电角度: --")
         self.eangle_var = localized_var(
             "电角度纹波: 尚未测量（请先运行电机，再停止）"
         )
@@ -548,6 +577,8 @@ class EasyMotorApp(tk.Tk):
         self._wave_csv_path: str | None = None
         self.wave_popup: tk.Toplevel | None = None
         self.wave_popup_canvas: tk.Canvas | None = None
+        self.encoder_debug_popup: tk.Toplevel | None = None
+        self.encoder_debug_plot = None
         self.wave_toggle_button: ttk.Button | None = None
         self.log_popup: tk.Toplevel | None = None
         self.log_popup_text: tk.Text | None = None
@@ -668,7 +699,7 @@ class EasyMotorApp(tk.Tk):
         )
         ttk.Label(
             overview_motor,
-            text="运动只由 CAN Control 发起；RS485 Debug 只读取内部状态和波形。",
+            text="正常运动使用 CAN；RS485 可执行受限的编码器调试。",
             foreground=WARNING_TEXT,
         ).pack(anchor="w", pady=(10, 0))
 
@@ -835,6 +866,19 @@ class EasyMotorApp(tk.Tk):
         ttk.Label(encoder_frame, textvariable=self.encoder_models_var).grid(
             row=0, column=0, sticky="w"
         )
+        ttk.Label(encoder_frame, textvariable=self.encoder_debug_state_var).grid(
+            row=1, column=0, sticky="w", pady=(4, 0)
+        )
+        ttk.Label(encoder_frame, textvariable=self.encoder_debug_angle_var).grid(
+            row=2, column=0, sticky="w", pady=(4, 0)
+        )
+        ttk.Button(encoder_frame, text="打开编码器调试窗口", command=self.open_encoder_debug_popup).grid(
+            row=0, column=1, rowspan=3, padx=(12, 0), sticky="e"
+        )
+        self.encoder_debug_quick_stop_button = ttk.Button(
+            encoder_frame, text="停止调试", command=self._stop_encoder_debug
+        )
+        self.encoder_debug_quick_stop_button.grid(row=0, column=2, rowspan=3, padx=(8, 0), sticky="e")
         encoder_frame.columnconfigure(0, weight=1)
 
         self.rs485_details_button = ttk.Button(
@@ -1105,6 +1149,9 @@ class EasyMotorApp(tk.Tk):
             or self.continuous_active
             or self.motion_command_active
             or self.stop_pending
+            or self.__dict__.get("encoder_debug_active", False)
+            or self.__dict__.get("encoder_debug_faulted", False)
+            or self.__dict__.get("encoder_debug_sync_mode") is not None
             or self.mci_state == 6
             or self.demo_service.phase != DemoPhase.IDLE
         )
@@ -1115,6 +1162,9 @@ class EasyMotorApp(tk.Tk):
             or self.pulse_active
             or self.continuous_active
             or self.stop_pending
+            or self.__dict__.get("encoder_debug_active", False)
+            or self.__dict__.get("encoder_debug_faulted", False)
+            or self.__dict__.get("encoder_debug_sync_mode") is not None
             or self.can_parameter_panel.busy
         )
         try:
@@ -1172,6 +1222,9 @@ class EasyMotorApp(tk.Tk):
             or self.continuous_active
             or self.stop_pending
             or self.pending_mit_single_command is not None
+            or self.__dict__.get("encoder_debug_active", False)
+            or self.__dict__.get("encoder_debug_faulted", False)
+            or self.__dict__.get("encoder_debug_sync_mode") is not None
             or self.can_parameter_panel.busy
         )
         if (
@@ -1378,6 +1431,15 @@ class EasyMotorApp(tk.Tk):
                         )
             except tk.TclError:
                 pass
+        if self.encoder_debug_popup is not None:
+            try:
+                if self.encoder_debug_popup.winfo_exists():
+                    self.encoder_debug_popup.title(ENGINEER_TEXT_EN["编码器调试窗口"] if self.language_var.get() == "en" else "编码器调试窗口")
+                    self._translate_widget_tree(self.encoder_debug_popup)
+                    if self.encoder_debug_plot is not None:
+                        self.encoder_debug_plot.set_language(self.language_var.get())
+            except tk.TclError:
+                pass
         if self.log_popup is not None:
             try:
                 if self.log_popup.winfo_exists():
@@ -1562,6 +1624,11 @@ class EasyMotorApp(tk.Tk):
         self.debug_connection_var.set(f"{port} | RS485 Debug @ {baud_rate:,}")
         self.connect_button.configure(text=tr(self.language_var.get(), "disconnect"))
         self._append_log("event", f"RS485 Debug connected {port} @ {baud_rate}\n")
+        # A previous client may have enabled output; the new session defaults off.
+        self.encoder_debug_print_var.set(False)
+        self.send_command("encdbg print 0", quiet=True)
+        self.encoder_debug_supported = None
+        self._begin_encoder_debug_sync("connect")
         self._update_control_state()
         self.after(100, self._request_debug_status)
 
@@ -1740,6 +1807,8 @@ class EasyMotorApp(tk.Tk):
         )
 
     def _disconnect_can(self) -> None:
+        if self.can_transport is not None and self.__dict__.get("encoder_debug_active", False):
+            self._stop_encoder_debug()
         activity_before_disconnect = self._motor_activity_active()
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
@@ -1807,6 +1876,27 @@ class EasyMotorApp(tk.Tk):
         connection = self.serial_port
         if connection is None:
             return
+        if self.encoder_debug_active:
+            self.send_command("encdbg stop", quiet=True)
+        if self.encoder_debug_printing:
+            self.send_command("encdbg print 0", quiet=True)
+        self.encoder_debug_active = False
+        self.encoder_debug_faulted = False
+        self.encoder_debug_printing = False
+        self.encoder_debug_stopping = False
+        self.encoder_debug_awaiting_start = False
+        self.encoder_debug_owned = False
+        self.encoder_debug_supported = None
+        self.encoder_debug_sync_mode = None
+        self.encoder_debug_query_generation += 1
+        self.encoder_debug_keepalive_generation += 1
+        self.encoder_debug_start_generation += 1
+        self.encoder_debug_print_generation += 1
+        self.encoder_debug_print_var.set(False)
+        self.encoder_debug_state_var.set("编码器调试: 已断开")
+        self.encoder_debug_angle_var.set("转子机械角度: --")
+        self._clear_encoder_debug_electrical_angles()
+        self._append_encoder_angle_sample(time.monotonic(), None, None, None)
         reader_thread = self.reader_thread
         self.reader_thread = None
         if self.streaming:
@@ -2201,6 +2291,7 @@ class EasyMotorApp(tk.Tk):
         }.get(mode)
 
     def _parse_status_line(self, line: str) -> None:
+        self._parse_encoder_debug_line(line)
         if "STM32G564REZ3 boot" in line:
             self.can_fault_latched = False
             self.mci_state = None
@@ -2489,15 +2580,361 @@ class EasyMotorApp(tk.Tk):
         else:
             self.eangle_var.set("电角度纹波: 无有效样本")
 
+    def open_encoder_debug_popup(self) -> None:
+        """Show the encoder controls without interrupting the debug session."""
+        if self.encoder_debug_popup is not None and self.encoder_debug_popup.winfo_exists():
+            self.encoder_debug_popup.lift()
+            self.encoder_debug_popup.focus_force()
+            return
+        from easymotor.features.encoder_debug.plot import EncoderAnglePlot
+
+        win = tk.Toplevel(self)
+        apply_window_icon(win)
+        apply_window_surface(win)
+        win.title(ENGINEER_TEXT_EN["编码器调试窗口"] if self.language_var.get() == "en" else "编码器调试窗口")
+        win.geometry("1000x620")
+        win.minsize(720, 420)
+        self.encoder_debug_popup = win
+        tools = ttk.Frame(win, padding=8)
+        tools.pack(fill=tk.X)
+        ttk.Label(tools, text="开环调试（电机轴 rpm）").grid(row=0, column=0, sticky="w")
+        self.encoder_debug_speed_entry = ttk.Entry(tools, textvariable=self.encoder_debug_speed_var, width=7)
+        self.encoder_debug_speed_entry.grid(row=0, column=1, padx=6)
+        self.encoder_debug_start_button = ttk.Button(tools, text="开始调试", command=self._start_encoder_debug)
+        self.encoder_debug_start_button.grid(row=0, column=2, padx=4)
+        self.encoder_debug_stop_button = ttk.Button(tools, text="停止调试", command=self._stop_encoder_debug)
+        self.encoder_debug_stop_button.grid(row=0, column=3, padx=4)
+        self.encoder_debug_print_check = ttk.Checkbutton(
+            tools, text="打印编码器角度", variable=self.encoder_debug_print_var,
+            command=self._toggle_encoder_debug_print,
+        )
+        self.encoder_debug_print_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(tools, textvariable=self.encoder_models_var).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(tools, textvariable=self.encoder_debug_state_var).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(tools, textvariable=self.encoder_debug_angle_var).grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(tools, textvariable=self.encoder_debug_virtual_var).grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(tools, textvariable=self.encoder_debug_electrical_var).grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.encoder_debug_plot = EncoderAnglePlot(win)
+        self.encoder_debug_plot.set_language(self.language_var.get())
+        self.encoder_debug_plot.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        ttk.Button(tools, text="清除波形", command=self.encoder_debug_plot.clear).grid(row=1, column=3, sticky="e", pady=(8, 0))
+        win.protocol("WM_DELETE_WINDOW", self._close_encoder_debug_popup)
+        self._translate_widget_tree(win)
+        self._update_encoder_debug_controls()
+
+    def _close_encoder_debug_popup(self) -> None:
+        win = self.encoder_debug_popup
+        self.encoder_debug_popup = None
+        self.encoder_debug_plot = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _update_encoder_debug_controls(self) -> None:
+        connected = self.serial_port is not None
+        active = self.encoder_debug_active
+        faulted = self.encoder_debug_faulted
+        available = connected and self.encoder_debug_supported is True and self.encoder_debug_sync_mode is None
+        stop_enabled = available or (connected and self.encoder_debug_sync_mode == "stop")
+        quick_stop = self.__dict__.get("encoder_debug_quick_stop_button")
+        if quick_stop is not None:
+            quick_stop.configure(state=tk.NORMAL if stop_enabled else tk.DISABLED)
+        if self.__dict__.get("encoder_debug_popup") is not None:
+            self.encoder_debug_start_button.configure(
+                state=tk.NORMAL if available and not active and not faulted and not self.streaming else tk.DISABLED
+            )
+            self.encoder_debug_stop_button.configure(state=tk.NORMAL if stop_enabled else tk.DISABLED)
+            self.encoder_debug_speed_entry.configure(state=tk.DISABLED if active else tk.NORMAL)
+            self.encoder_debug_print_check.configure(
+                state=tk.NORMAL if available and not self.streaming and not self.encoder_debug_stopping
+                and (not active or self.encoder_debug_owned) else tk.DISABLED
+            )
+
+    def _begin_encoder_debug_sync(self, mode: str) -> None:
+        self.encoder_debug_query_generation += 1
+        self.encoder_debug_sync_mode = mode
+        self.encoder_debug_expected_token = 0
+        generation = self.encoder_debug_query_generation
+        self.after(50, lambda: self._encoder_debug_query_tick(generation))
+        self.after(2000, lambda: self._encoder_debug_sync_timeout(generation))
+
+    def _encoder_debug_query_tick(self, generation: int) -> None:
+        if (generation != self.encoder_debug_query_generation or self.serial_port is None
+                or self.encoder_debug_sync_mode is None):
+            return
+        self.encoder_debug_query_token = self.encoder_debug_query_token % 2147483647 + 1
+        token = self.encoder_debug_query_token
+        if self.send_command(f"encdbg status {token}", quiet=True, strict_quiet=True):
+            self.encoder_debug_expected_token = token
+        self.after(300, lambda: self._encoder_debug_query_tick(generation))
+
+    def _encoder_debug_sync_timeout(self, generation: int) -> None:
+        if generation != self.encoder_debug_query_generation or self.encoder_debug_sync_mode is None:
+            return
+        mode = self.encoder_debug_sync_mode
+        self.encoder_debug_sync_mode = None
+        self.encoder_debug_query_generation += 1
+        if mode == "connect":
+            # Older firmware has no encdbg capability. Normal CAN stays usable.
+            self.encoder_debug_supported = False
+            self.encoder_debug_state_var.set("编码器调试: 当前固件不支持")
+        else:
+            self.encoder_debug_printing = False
+            self.encoder_debug_print_var.set(False)
+            self.encoder_debug_state_var.set("编码器调试: 停止未确认，请重试或重新连接")
+        self._update_control_state()
+
+    def _encoder_debug_keepalive_tick(self, generation: int) -> None:
+        if generation != self.encoder_debug_keepalive_generation or self.serial_port is None:
+            return
+        if self.encoder_debug_stopping or not ((self.encoder_debug_active and self.encoder_debug_owned) or self.encoder_debug_printing):
+            return
+        # Do not collide with incoming half-duplex data; the next tick retries.
+        self.send_command("encdbg keepalive", quiet=True, strict_quiet=True)
+        self.after(200, lambda: self._encoder_debug_keepalive_tick(generation))
+
+    def _refresh_encoder_debug_keepalive(self) -> None:
+        self.encoder_debug_keepalive_generation += 1
+        generation = self.encoder_debug_keepalive_generation
+        if not self.encoder_debug_stopping and ((self.encoder_debug_active and self.encoder_debug_owned) or self.encoder_debug_printing):
+            self.after(100, lambda: self._encoder_debug_keepalive_tick(generation))
+
+    def _start_encoder_debug(self) -> None:
+        if self.serial_port is None:
+            messagebox.showwarning("Encoder debug", "Connect RS485 Debug first.", parent=self)
+            return
+        if self.encoder_debug_supported is not True or self.encoder_debug_sync_mode is not None:
+            return
+        if self.streaming or self._motor_activity_active() or self.can_parameter_panel.busy:
+            messagebox.showwarning(
+                "Encoder debug", "Stop CAN motion and waveform streaming before encoder diagnostics.", parent=self
+            )
+            return
+        try:
+            speed = float(self.encoder_debug_speed_var.get().strip())
+            speed_x10 = round(speed * 10)
+            if not (1 <= speed_x10 <= 28) or abs(speed * 10 - speed_x10) > 1e-6:
+                raise ValueError
+        except (ValueError, OverflowError):
+            messagebox.showwarning("Encoder debug", "Enter 0.1 to 2.8 motor rpm in 0.1 rpm steps.", parent=self)
+            return
+        if not self.send_command(f"encdbg start {speed_x10}"):
+            return
+        self.encoder_debug_active = True
+        self.encoder_debug_owned = True
+        self.encoder_debug_stopping = False
+        self.encoder_debug_awaiting_start = True
+        self.encoder_debug_state_var.set("编码器调试: 等待启动确认")
+        self.encoder_debug_start_generation += 1
+        generation = self.encoder_debug_start_generation
+        self._refresh_encoder_debug_keepalive()
+        self._update_control_state()
+        self.after(2000, lambda: self._encoder_debug_start_timeout(generation))
+
+    def _encoder_debug_start_timeout(self, generation: int) -> None:
+        if generation != self.encoder_debug_start_generation or not self.encoder_debug_active:
+            return
+        # Never sustain motion without an explicit response from the controller.
+        self._stop_encoder_debug()
+        self.encoder_debug_state_var.set("编码器调试: 启动未确认，正在停止")
+
+    def _stop_encoder_debug(self) -> None:
+        if self.serial_port is None:
+            return
+        # In FAULT this acknowledges only the diagnostic session; the
+        # controller's motor/protection faults are never cleared here.
+        self.encoder_debug_active = True
+        self.encoder_debug_stopping = True
+        self.encoder_debug_awaiting_start = False
+        self.encoder_debug_start_generation += 1
+        self._refresh_encoder_debug_keepalive()
+        self.send_command("encdbg stop")
+        self._begin_encoder_debug_sync("stop")
+        self.encoder_debug_state_var.set("编码器调试: 正在停止，等待确认")
+        self._update_control_state()
+
+    def _toggle_encoder_debug_print(self) -> None:
+        enabled = bool(self.encoder_debug_print_var.get())
+        if (self.serial_port is None or self.streaming or self.encoder_debug_stopping
+                or self.encoder_debug_supported is not True or self.encoder_debug_sync_mode is not None
+                or (self.encoder_debug_active and not self.encoder_debug_owned)):
+            self.encoder_debug_print_var.set(self.encoder_debug_printing)
+            return
+        if self.send_command(f"encdbg print {int(enabled)}"):
+            self.encoder_debug_printing = enabled
+            self.encoder_debug_print_generation += 1
+            if not enabled:
+                self.encoder_debug_angle_var.set("转子机械角度: --")
+                self._clear_encoder_debug_electrical_angles()
+                self._append_encoder_angle_sample(time.monotonic(), None, None, None)
+            else:
+                generation = self.encoder_debug_print_generation
+                self.encoder_debug_last_angle_time = time.monotonic()
+                self.after(2000, lambda: self._encoder_debug_check_angle(generation))
+            self._refresh_encoder_debug_keepalive()
+        else:
+            self.encoder_debug_print_var.set(self.encoder_debug_printing)
+        self._update_control_state()
+
+    def _encoder_debug_check_angle(self, generation: int) -> None:
+        if generation != self.encoder_debug_print_generation or not self.encoder_debug_printing:
+            return
+        if time.monotonic() - self.encoder_debug_last_angle_time >= 2.0:
+            self.encoder_debug_angle_var.set("转子机械角度: 无近期数据")
+            self._clear_encoder_debug_electrical_angles()
+            self._append_encoder_angle_sample(time.monotonic(), None, None, None)
+        self.after(1000, lambda: self._encoder_debug_check_angle(generation))
+
+    def _clear_encoder_debug_electrical_angles(self) -> None:
+        virtual = self.__dict__.get("encoder_debug_virtual_var")
+        electrical = self.__dict__.get("encoder_debug_electrical_var")
+        if virtual is not None:
+            virtual.set("虚拟电角度: --")
+        if electrical is not None:
+            electrical.set("编码器电角度: --")
+
+    def _append_encoder_angle_sample(self, timestamp: float, mechanical: float | None,
+                                     virtual: float | None, electrical: float | None) -> None:
+        plot = self.__dict__.get("encoder_debug_plot")
+        if plot is not None:
+            plot.append_sample(timestamp, mechanical, virtual, electrical)
+
+    def _parse_encoder_debug_line(self, line: str) -> None:
+        queried = re.fullmatch(
+            r"ENCDBG_STATUS token=(\d+) state=(IDLE|STARTING|RUNNING|STOPPING|FAULT)", line.strip()
+        )
+        if queried:
+            token, state = int(queried.group(1)), queried.group(2)
+            mode = self.encoder_debug_sync_mode
+            if mode is None or token != self.encoder_debug_expected_token:
+                return
+            if mode == "stop" and state not in {"IDLE", "FAULT"}:
+                return
+            self.encoder_debug_supported = True
+            self.encoder_debug_sync_mode = None
+            self.encoder_debug_query_generation += 1
+            self.encoder_debug_start_generation += 1
+            self.encoder_debug_awaiting_start = False
+            self.encoder_debug_owned = False
+            self.encoder_debug_active = state in {"STARTING", "RUNNING", "STOPPING"}
+            self.encoder_debug_faulted = state == "FAULT"
+            self.encoder_debug_stopping = state == "STOPPING"
+            self.encoder_debug_state_var.set(f"ENCDBG state={state}")
+            if state == "STOPPING":
+                self._begin_encoder_debug_sync("stop")
+            else:
+                self._refresh_encoder_debug_keepalive()
+            self._update_control_state()
+            return
+        angle = re.fullmatch(
+            r"ENCDBG_ANGLE raw=(\d+) cpr=(\d+) valid=([01])"
+            r"(?: virtual=(\d+) virtual_valid=([01]) electrical=(\d+) electrical_valid=([01]) calibrated=([01]))?",
+            line.strip(),
+        )
+        if angle:
+            if not self.encoder_debug_printing:
+                return
+            now = time.monotonic()
+            self.encoder_debug_last_angle_time = now
+            raw, cpr, valid = (int(value) for value in angle.groups()[:3])
+            mechanical = None
+            if valid and cpr > 0 and raw < cpr:
+                mechanical = raw * 360.0 / cpr
+                self.encoder_debug_angle_var.set(f"转子机械角度: {mechanical:.2f}° ({raw}/{cpr})")
+            else:
+                self.encoder_debug_angle_var.set("转子机械角度: 无效或不可用")
+            virtual_angle = electrical_angle = None
+            virtual_var = self.__dict__.get("encoder_debug_virtual_var")
+            electrical_var = self.__dict__.get("encoder_debug_electrical_var")
+            if angle.group(4) is not None:
+                virtual_raw, virtual_valid, electrical_raw, electrical_valid, calibrated = (
+                    int(value) for value in angle.groups()[3:]
+                )
+                if virtual_valid and virtual_raw < 65536:
+                    virtual_angle = virtual_raw * 360.0 / 65536
+                if electrical_valid and electrical_raw < 65536:
+                    electrical_angle = electrical_raw * 360.0 / 65536
+                if virtual_var is not None:
+                    virtual_var.set("虚拟电角度: --" if virtual_angle is None else
+                                    f"虚拟电角度: {virtual_angle:.2f}°")
+                if electrical_var is not None:
+                    if electrical_angle is None:
+                        electrical_var.set("编码器电角度: 无效或不可用")
+                    else:
+                        qualifier = "已对齐" if calibrated else "未对齐，仅供参考"
+                        electrical_var.set(f"编码器电角度: {electrical_angle:.2f}° ({qualifier})")
+            else:
+                self._clear_encoder_debug_electrical_angles()
+            self._append_encoder_angle_sample(now, mechanical, virtual_angle, electrical_angle)
+            return
+        printed = re.match(r"^ENCDBG_PRINT enabled=0 reason=(timeout|wave)(?:\s|$)", line)
+        if printed and self.encoder_debug_printing:
+            self.encoder_debug_printing = False
+            self.encoder_debug_print_var.set(False)
+            self.encoder_debug_print_generation += 1
+            self.encoder_debug_angle_var.set("转子机械角度: 不可用")
+            self._clear_encoder_debug_electrical_angles()
+            self._append_encoder_angle_sample(time.monotonic(), None, None, None)
+            self.encoder_debug_state_var.set(f"编码器角度输出已停止: {printed.group(1)}")
+            self._refresh_encoder_debug_keepalive()
+            self._update_control_state()
+            return
+        status = re.match(r"^ENCDBG state=(IDLE|STARTING|RUNNING|STOPPING|FAULT|REJECTED)(?:\s|$)", line)
+        if not status:
+            return
+        if self.encoder_debug_sync_mode is not None:
+            # Unsolicited state reports may have been queued before the
+            # latest stop or reconnection; only a token-matched query is a barrier.
+            return
+        state = status.group(1)
+        if self.encoder_debug_awaiting_start and state == "IDLE":
+            # This may be a delayed reply to an earlier stop. Require a
+            # start acknowledgement or the bounded start timeout instead.
+            return
+        if self.encoder_debug_stopping:
+            # Even after a query timeout, queued state reports cannot confirm
+            # this stop; retrying issues a fresh token-matched status query.
+            return
+        self.encoder_debug_state_var.set(line.strip())
+        if state in {"IDLE", "FAULT", "REJECTED"}:
+            self.encoder_debug_active = False
+            self.encoder_debug_stopping = False
+            self.encoder_debug_awaiting_start = False
+            self.encoder_debug_owned = False
+            if state == "IDLE":
+                self.encoder_debug_faulted = False
+            elif state == "FAULT":
+                self.encoder_debug_faulted = True
+            self.encoder_debug_start_generation += 1
+            self._refresh_encoder_debug_keepalive()
+        elif state in {"STARTING", "RUNNING"}:
+            self.encoder_debug_active = True
+            self.encoder_debug_awaiting_start = False
+            self.encoder_debug_start_generation += 1
+        elif state == "STOPPING":
+            self.encoder_debug_active = True
+            self.encoder_debug_stopping = True
+            self._refresh_encoder_debug_keepalive()
+            self._begin_encoder_debug_sync("stop")
+        self._update_control_state()
+
     def send_command(self, command: str, quiet: bool = False,
                      strict_quiet: bool = False) -> bool:
         normalized = command.strip().lower()
-        diagnostic_command = normalized == "status" or normalized.startswith("wave ")
+        status_query = re.fullmatch(r"encdbg status ([1-9][0-9]{0,9})", normalized)
+        diagnostic_command = (
+            normalized == "status"
+            or normalized.startswith("wave ")
+            or re.fullmatch(r"encdbg (?:keepalive|stop|print [01]|start (?:[1-9]|1[0-9]|2[0-8]))", normalized) is not None
+            or (status_query is not None and int(status_query.group(1)) <= 2147483647)
+        )
         if not diagnostic_command:
             if not quiet:
                 self._append_log(
                     "error",
-                    f"RS485 debug is read-only; command '{command}' was blocked. Use CAN for motor control.\n",
+                    f"RS485 command '{command}' is not an allowed diagnostic command.\n",
                 )
             return False
         if self.serial_port is None:
@@ -2559,6 +2996,11 @@ class EasyMotorApp(tk.Tk):
                 ),
             )
             return
+        if not self.streaming and (self.encoder_debug_active or self.encoder_debug_printing or self.encoder_debug_sync_mode is not None):
+            messagebox.showwarning(
+                "Encoder debug", "Stop encoder diagnostics and angle printing before starting waveforms.", parent=self
+            )
+            return
         if not self.streaming:
             dec = max(1, min(100, self.wave_dec_var.get()))
             self.wave_dec_var.set(dec)
@@ -2585,6 +3027,7 @@ class EasyMotorApp(tk.Tk):
                 self._wave_sample_rate_hz = 50_000.0 / dec
             if self.send_command(command):
                 self.streaming = True
+                self._update_encoder_debug_controls()
                 self._wave_off_deadline = None
                 self.waveform_store.reset()
                 self.wave_decoder = WaveFrameDecoder()
@@ -2663,6 +3106,7 @@ class EasyMotorApp(tk.Tk):
         seq, iu, iv, iw = frame
         if seq == WAVE_END_SEQ:
             self.streaming = False
+            self._update_encoder_debug_controls()
             self._wave_off_deadline = None
             self.wave_status_var.set("波形: 已停止")
             if self.wave_toggle_button is not None:
@@ -2957,6 +3401,7 @@ class EasyMotorApp(tk.Tk):
                 and time.monotonic() >= self._wave_off_deadline
             ):
                 self.streaming = False
+                self._update_encoder_debug_controls()
                 self._wave_off_deadline = None
                 self.wave_status_var.set("波形: 已停止(未收到结束帧)")
                 if self.wave_toggle_button is not None:
@@ -3204,6 +3649,10 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
+        if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
+                or self.__dict__.get("encoder_debug_sync_mode") is not None):
+            self._append_log("error", "Stop encoder diagnostics before CAN motion.\n")
+            return False
         if self.can_transport is None:
             return False
         try:
@@ -3321,7 +3770,9 @@ class EasyMotorApp(tk.Tk):
             return
 
     def send_speed(self, value: int) -> bool:
-        if self.can_transport is None:
+        if (self.can_transport is None or self.__dict__.get("encoder_debug_active", False)
+                or self.__dict__.get("encoder_debug_faulted", False)
+                or self.__dict__.get("encoder_debug_sync_mode") is not None):
             return False
         try:
             self.can_transport.command_velocity(value)
@@ -3425,6 +3876,9 @@ class EasyMotorApp(tk.Tk):
         self._operation_log("event", "Zero requested.\n")
 
     def _mit_send_once(self, command: MitCommand) -> None:
+        if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
+                or self.__dict__.get("encoder_debug_sync_mode") is not None):
+            raise RuntimeError("stop encoder diagnostics before CAN motion")
         transport = self.can_transport
         if transport is None or not self._parameter_connection_ready():
             raise RuntimeError("CAN is not connected and enumerated")
@@ -3447,6 +3901,9 @@ class EasyMotorApp(tk.Tk):
         self._send_mit_single_frame(command)
 
     def _send_mit_single_frame(self, command: MitCommand) -> None:
+        if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
+                or self.__dict__.get("encoder_debug_sync_mode") is not None):
+            raise RuntimeError("stop encoder diagnostics before CAN motion")
         transport = self.can_transport
         if transport is None or self.mci_state != 6:
             raise RuntimeError("motor did not enter MOTOR mode")
@@ -3464,6 +3921,9 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor()
 
     def _mit_start_hold(self, command: MitCommand) -> None:
+        if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
+                or self.__dict__.get("encoder_debug_sync_mode") is not None):
+            raise RuntimeError("stop encoder diagnostics before CAN motion")
         if self.can_transport is None or self.mci_state != 6:
             raise RuntimeError("enable the motor and wait for MOTOR feedback first")
         self.can_transport.command_mit(command)
@@ -3581,6 +4041,8 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def stop_motor(self) -> None:
+        if self.__dict__.get("encoder_debug_active", False):
+            self._stop_encoder_debug()
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
         self.demo_service.cancel()
@@ -3647,6 +4109,7 @@ class EasyMotorApp(tk.Tk):
 
     def _update_control_state(self) -> None:
         self._render_demo_view()
+        self._update_encoder_debug_controls()
 
     def clear_log(self) -> None:
         self._log_entries.clear()

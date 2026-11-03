@@ -306,7 +306,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 )
             self.assertFalse(current.exists())
             self.assertEqual(install.read_bytes(), b"new-version")
-            self.assertEqual(Path(start.call_args_list[-1].args[0]), install)
+            self.assertEqual(Path(start.call_args_list[-1].args[0]).resolve(), install.resolve())
             self.assertFalse(list(app_dir.glob("*.previous")))
             self.assertIn(f"{current.name} -> {install.name}", log_path.read_text(encoding="utf-8"))
 
@@ -398,7 +398,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 )
             self.assertEqual(current.read_bytes(), b"old-version")
             self.assertEqual(install.read_bytes(), b"unknown-user-file")
-            self.assertEqual(Path(start.call_args.args[0]), current)
+            self.assertEqual(Path(start.call_args.args[0]).resolve(), current.resolve())
             self.assertIn("different content", log_path.read_text(encoding="utf-8"))
 
     def test_unreadable_existing_target_restarts_old_version(self):
@@ -431,7 +431,7 @@ class InstallerSafetyTests(unittest.TestCase):
                     self._helper_arguments(current, install, asset_name, marker, log_path)
                 )
             self.assertEqual(current.read_bytes(), b"old-version")
-            self.assertEqual(Path(start.call_args.args[0]), current)
+            self.assertEqual(Path(start.call_args.args[0]).resolve(), current.resolve())
             self.assertIn("could not be verified", log_path.read_text(encoding="utf-8"))
 
     def test_start_failure_restores_old_name_and_content(self):
@@ -468,7 +468,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 )
             self.assertEqual(current.read_bytes(), b"old-version")
             self.assertFalse(install.exists())
-            self.assertEqual(starts[-1], current)
+            self.assertEqual(starts[-1].resolve(), current.resolve())
             self.assertIn("previous version restored", log_path.read_text(encoding="utf-8"))
 
     def test_uac_relaunch_preserves_old_new_and_asset_arguments(self):

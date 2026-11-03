@@ -17,15 +17,14 @@ if not "%EXIT_CODE%"=="0" (
     pause
 )
 
-endlocal
-exit /b %EXIT_CODE%
+endlocal & exit /b %EXIT_CODE%
 
 :help
 echo EasyMotor one-file Windows release builder
 echo.
 echo Usage:
-echo   build_easymotor_release.bat [-Clean] [-Version 1.2.3] [-WriteChecksum]
+echo   build_easymotor_release.bat [-Clean] [-WriteChecksum]
 echo.
-echo Default output: release\EasyMotor_v1.0.0_win-x64.exe
+echo Default output: release\EasyMotor_v^<version^>_win-x64.exe
 endlocal
 exit /b 0
