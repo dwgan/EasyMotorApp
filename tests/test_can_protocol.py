@@ -18,6 +18,7 @@ from easymotor.protocols.can_motor import (
     build_save,
     build_set_node_id,
     build_set_zero,
+    build_status_query,
     build_velocity_control,
     encode_at_frame,
     make_id,
@@ -93,12 +94,24 @@ class CanProtocolTests(unittest.TestCase):
             MitCommand(velocity_rad_s=15.01),
             MitCommand(kp=5000.01),
             MitCommand(kd=100.01),
-            MitCommand(torque_nm=0.01),
+            MitCommand(torque_nm=120.01),
         )
         for command in invalid:
             with self.subTest(command=command):
                 with self.assertRaises(ValueError):
                     build_mit_control(command, node_id=1)
+
+    def test_mit_torque_feedforward_is_encoded_in_the_id(self):
+        command = MitCommand(torque_nm=7.08)
+        frame = build_mit_control(command, node_id=0x7F)
+        self.assertEqual(frame.arbitration_id >> 24, 0x01)
+        self.assertEqual(frame.arbitration_id & 0xFF, 0x7F)
+        self.assertEqual(frame.data, bytes.fromhex("80 00 80 00 00 00 00 00"))
+        torque_raw = (frame.arbitration_id >> 8) & 0xFFFF
+        decoded = torque_raw * 240.0 / 65535.0 - 120.0
+        self.assertAlmostEqual(decoded, 7.08, delta=0.004)
+        negative = build_mit_control(MitCommand(torque_nm=-7.08), node_id=0x7F)
+        self.assertLess((negative.arbitration_id >> 8) & 0xFFFF, 0x8000)
 
     def test_zero_id_and_save_frames_match_rs04_layout(self):
         self.assertEqual(
@@ -123,6 +136,18 @@ class CanProtocolTests(unittest.TestCase):
         self.assertEqual(clear.data, bytes.fromhex("33 70 00 00 00 00 00 00"))
         with self.assertRaises(ValueError):
             build_parameter_write(0x7033, 1, node_id=1)
+
+    def test_nominal_torque_constant_is_readable(self):
+        frame = build_parameter_read(0x3042, node_id=1)
+        self.assertEqual(frame.arbitration_id, 0x1100FD01)
+        self.assertEqual(frame.data[:2], bytes.fromhex("42 30"))
+        with self.assertRaises(ValueError):
+            build_parameter_write(0x3042, 1.485, node_id=1)
+
+    def test_type2_status_query_matches_the_observed_rs04_frame(self):
+        frame = build_status_query(node_id=2)
+        self.assertEqual(frame.arbitration_id, 0x0200FD02)
+        self.assertEqual(frame.data, bytes.fromhex("01 00 00 00 00 00 00 00"))
 
     def test_speed_reference_rejects_values_outside_demo_envelope(self):
         for value in (-101, 101, 5.0, True):

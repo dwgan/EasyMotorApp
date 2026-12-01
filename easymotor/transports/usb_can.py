@@ -20,6 +20,7 @@ from easymotor.protocols.can_motor import (
     build_save,
     build_set_node_id,
     build_set_zero,
+    build_status_query,
     build_stop,
     build_velocity_control,
     encode_at_frame,
@@ -52,6 +53,7 @@ class UsbCanMotorTransport:
         self._reader_thread: threading.Thread | None = None
         self._last_feedback_time = 0.0
         self._last_feedback_mode: int | None = None
+        self.node_feedback_received_at = 0.0
 
     @property
     def connected(self) -> bool:
@@ -82,6 +84,7 @@ class UsbCanMotorTransport:
         self._connection = connection
         self._last_feedback_time = 0.0
         self._last_feedback_mode = None
+        self.node_feedback_received_at = 0.0
         self._reader_stop.clear()
         self._reader_thread = threading.Thread(
             target=self._reader_loop, name="easymotor-usb-can", daemon=True
@@ -106,6 +109,10 @@ class UsbCanMotorTransport:
         """Probe one node without changing the active motion target."""
         target_id = self.node_id if node_id is None else node_id
         self.send(build_device_id_request(target_id, self.host_id))
+
+    def query_status(self) -> None:
+        """Ask for one Type-2 snapshot without enabling the motor."""
+        self.send(build_status_query(self.node_id, self.host_id))
 
     def set_active_report(self, enabled: bool) -> None:
         self.send(build_active_report(enabled, self.node_id, self.host_id))
@@ -169,4 +176,6 @@ class UsbCanMotorTransport:
                 if feedback is not None:
                     self._last_feedback_time = time.monotonic()
                     self._last_feedback_mode = feedback.mode
+                    if feedback.node_id == self.node_id:
+                        self.node_feedback_received_at = self._last_feedback_time
                 self.event_queue.put(("can_frame", frame))

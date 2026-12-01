@@ -20,6 +20,7 @@ TEXT = {
         "zero": "Set current zero",
         "enable": "Enable / align",
         "disable": "STOP / Disable",
+        "query": "Query status (Type 2)",
         "position": "Position (rad)",
         "velocity": "Velocity (rad/s)",
         "kp": "Kp (Nm/rad)",
@@ -30,7 +31,9 @@ TEXT = {
         "maintenance": "Show Maintenance",
         "read_alignment": "Read Alignment Status",
         "save_alignment": "Save Rotor Alignment",
-        "locked": "Torque FF locked until measured calibration",
+        "torque_note_nominal": "Torque FF uncalibrated: nominal conversion 1.485 Nm/Apk",
+        "torque_note_measured": "Torque FF: measured conversion active",
+        "torque_note_unknown": "Torque FF: calibration unknown; nominal conversion 1.485 Nm/Apk",
         "status": "Zero: not set | Calibration: unknown | MIT refresh: idle",
         "need_connection": "Connect and enumerate CAN first.",
         "step": "Target position is too far from live feedback.",
@@ -41,6 +44,7 @@ TEXT = {
         "zero": "设置当前位置为零",
         "enable": "使能 / 对齐",
         "disable": "停止 / 失能",
+        "query": "查询状态（Type 2）",
         "position": "位置（rad）",
         "velocity": "速度（rad/s）",
         "kp": "Kp（Nm/rad）",
@@ -51,7 +55,9 @@ TEXT = {
         "maintenance": "显示维护操作",
         "read_alignment": "读取对齐状态",
         "save_alignment": "保存转子对齐",
-        "locked": "完成实测标定前禁止前馈力矩",
+        "torque_note_nominal": "前馈未标定：按名义系数 1.485 Nm/Apk 执行",
+        "torque_note_measured": "前馈：使用实测换算系数",
+        "torque_note_unknown": "前馈：标定状态未知，按名义系数 1.485 Nm/Apk 执行",
         "status": "零位：未设置 | 标定：未知 | MIT 刷新：空闲",
         "need_connection": "请先连接并枚举 CAN 电机。",
         "step": "目标位置离实时反馈太远。",
@@ -73,6 +79,7 @@ class MitBenchPanel(ttk.LabelFrame):
         save_alignment: Callable[[], None],
         enable: Callable[[], bool],
         stop: Callable[[], None],
+        query_status: Callable[[], None],
         send_once: Callable[[MitCommand], None],
         start_hold: Callable[[MitCommand], None],
     ) -> None:
@@ -85,6 +92,7 @@ class MitBenchPanel(ttk.LabelFrame):
         self._save_alignment = save_alignment
         self._enable = enable
         self._stop = stop
+        self._query_status = query_status
         self._send_once = send_once
         self._start_hold = start_hold
         self.zero_valid = False
@@ -112,6 +120,7 @@ class MitBenchPanel(ttk.LabelFrame):
         for column, key, command in (
             (0, "enable", self._on_enable),
             (1, "disable", self._on_stop),
+            (2, "query", self._on_query),
         ):
             self.buttons[key] = ttk.Button(self, command=command, width=16)
             self.buttons[key].grid(row=0, column=column, padx=4)
@@ -133,8 +142,10 @@ class MitBenchPanel(ttk.LabelFrame):
         self.buttons["send"].grid(row=2, column=5, padx=3)
         self.buttons["hold"] = ttk.Button(self, command=self._on_hold)
         self.buttons["hold"].grid(row=2, column=6, padx=3)
-        self.labels["locked"] = ttk.Label(self, foreground="#9A6700")
-        self.labels["locked"].grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        # Kept out of ``self.labels`` because its text depends on the live
+        # calibration readback rather than on the language only.
+        self.torque_note_label = ttk.Label(self, foreground="#9A6700")
+        self.torque_note_label.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(
             self,
             textvariable=self.status_var,
@@ -265,6 +276,10 @@ class MitBenchPanel(ttk.LabelFrame):
     def _on_stop(self) -> None:
         self._show_action_error(self._stop)
 
+    def _on_query(self) -> None:
+        if self._require_connection():
+            self._show_action_error(self._query_status)
+
     def update_feedback(self, feedback: MotorFeedback) -> None:
         if (
             self._zero_requested
@@ -276,8 +291,10 @@ class MitBenchPanel(ttk.LabelFrame):
         self._render_status(feedback)
 
     def set_calibrated(self, value: bool) -> None:
+        # Nonzero feed-forward is legal on uncalibrated drives (the firmware
+        # falls back to the datasheet nominal conversion), so a calibration
+        # readback must not wipe what the operator typed.
         self.calibrated = value
-        self.torque_var.set("0.0")
         self._render_status()
 
     def set_zero_valid(self, value: bool) -> None:
@@ -303,8 +320,16 @@ class MitBenchPanel(ttk.LabelFrame):
         zero = ("有效" if self.zero_valid else "未设置") if language == "zh" else ("valid" if self.zero_valid else "not set")
         if self.calibrated is None:
             calibration = "未知" if language == "zh" else "unknown"
+            note_key, note_colour = "torque_note_unknown", "#9A6700"
+        elif self.calibrated:
+            calibration = "有效" if language == "zh" else "valid"
+            note_key, note_colour = "torque_note_measured", "#1A7F37"
         else:
-            calibration = ("有效" if self.calibrated else "未标定") if language == "zh" else ("valid" if self.calibrated else "not calibrated")
+            calibration = "未标定" if language == "zh" else "not calibrated"
+            note_key, note_colour = "torque_note_nominal", "#9A6700"
+        self.torque_note_label.configure(
+            text=self._text(note_key), foreground=note_colour
+        )
         refresh = ("运行" if self.holding else "空闲") if language == "zh" else ("active" if self.holding else "idle")
         live = ""
         if feedback is not None:

@@ -459,6 +459,10 @@ class AppModeInterfaceTests(unittest.TestCase):
         class _Transport:
             def __init__(self):
                 self.commands = []
+                self.mode_selects = 0
+
+            def select_mit_mode(self):
+                self.mode_selects += 1
 
             def command_mit(self, command):
                 self.commands.append(command)
@@ -481,6 +485,7 @@ class AppModeInterfaceTests(unittest.TestCase):
         app._mit_send_once(command)
         self.assertIs(app.pending_mit_single_command, command)
         self.assertEqual(transport.commands, [])
+        self.assertEqual(transport.mode_selects, 1)
 
         app.mci_state = 6
         app.pending_mit_single_command = None

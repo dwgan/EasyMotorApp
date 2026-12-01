@@ -11,6 +11,52 @@ from typing import Final
 DEFAULT_LANGUAGE: Final = "en"
 LANGUAGES: Final = ("en", "zh_CN")
 
+FAW_DYNO_TEXT = {
+    "tab_standard": ("MIT / 参数", "MIT / Parameters"),
+    "tab_dyno": ("FAW 测功机", "FAW Dynamometer"),
+    "mode": ("试验模式", "Test mode"), "speed": ("恒转速", "Constant speed"),
+    "torque": ("恒转矩", "Constant torque"), "locked": ("堵转电流", "Locked-rotor current"),
+    "speed_track": ("转速跟随", "Speed tracking"), "torque_track": ("转矩跟随", "Torque tracking"),
+    "position_track": ("位置跟随", "Position tracking"),
+    "target": ("目标 A", "Target A"), "second": ("目标 B", "Target B"),
+    "period": ("三角轨迹周期 (s)", "Triangle period (s)"),
+    "duration": ("试验时长 (s)", "Test duration (s)"),
+    "peak_cap": ("堵转 Iq 给定上限（最高 15 A 峰值）", "Locked Iq command limit (max 15 A peak)"),
+    "phase_cap": ("Iq 给定上限（最高 15 A 相电流 RMS 等效）", "Iq command limit (max 15 A phase RMS equivalent)"),
+    "apply_speed": ("应用转速", "Apply speed"),
+    "invalid_live_speed": ("请输入 −3000 至 3000 电机 rpm；当前转速给定保持不变。", "Enter a motor speed from -3000 to 3000 rpm. The previous command remains active."),
+    "phase_trip_note": ("配套 FAW 台架固件的运行保护阈值约为 36.1 A 瞬时相电流。",
+                        "The FAW dyno firmware trips at approximately 36.1 A instantaneous phase current during operation."),
+    "phase_cap_invalid": ("试验未启动。请填写相电流限幅，最高 15 A RMS，可先填 1 A。",
+                          "Test not started. Enter a phase current limit up to 15 A RMS. For example, enter 1 A."),
+    "peak_cap_invalid": ("试验未启动。请填写堵转 Iq 限幅，最高 15 A 峰值，可先填 1 A。",
+                         "Test not started. Enter a locked-rotor Iq limit up to 15 A peak. For example, enter 1 A."),
+    "FAW dyno firmware required (0x7040)": (
+        "试验未启动。当前固件不支持此台架协议，请烧录 Joint1kW_FAW_Dyno_20kHz_1mR 后重新连接。",
+        "Test not started. Flash Joint1kW_FAW_Dyno_20kHz_1mR and reconnect. The drive does not support this dyno protocol."),
+    "No response to 0x7040": (
+        "试验未启动。台架识别请求 0x7040 无应答，请检查目标 CAN 节点、连接和板上固件配置。",
+        "Test not started. No response to dyno ID 0x7040. Check the CAN node, connection and drive firmware."),
+    "acceleration": ("电机加速度 (rpm/s)", "Motor acceleration (rpm/s)"),
+    "kp": ("位置 Kp (N·m/rad)", "Position Kp (N·m/rad)"),
+    "kd": ("阻尼 Kd (N·m·s/rad)", "Damping Kd (N·m·s/rad)"),
+    "start": ("开始试验", "Start test"), "stop": ("停止 / 失能", "STOP / Disable"),
+    "export": ("导出本次 CSV", "Export test CSV"),
+    "diagnostics": ("导出诊断包", "Export diagnostics"),
+    "empty": ("就绪", "Ready"), "setup": ("核对固件和参数", "Checking firmware and settings"),
+    "enable": ("等待电机进入 RUN", "Waiting for RUN"), "run": ("运行中", "Running"),
+    "done": ("到达试验时长", "Duration reached"), "stopped": ("已取消指令刷新", "Command refresh stopped"),
+    "cannot": ("需要已枚举的 CAN 电机处于 IDLE，且无其他操作。", "Connect and enumerate an idle CAN motor and finish other operations."),
+    "speed_axis": ("电机轴 rpm", "motor rpm"), "torque_axis": ("输出轴 N·m", "output N·m"),
+    "pos_axis": ("输出轴 rad", "output rad"), "iq_axis": ("Iq A 峰值", "Iq A peak"),
+    "speed_help": ("测功机施加负载转矩，驱动器控速。", "Apply load torque with the dynamometer. The drive controls speed."),
+    "torque_help": ("测功机控速，驱动器按标定给定转矩。", "Regulate speed with the dynamometer. The drive commands calibrated torque."),
+    "pos_help": ("输出轴位置由转子按 18∶1 折算。请先在 MIT 维护页设零。", "Output position is inferred at 18:1. Set the joint zero in MIT Maintenance first."),
+    "lock_help": ("先在自由轴上完成电角度对齐，再机械锁轴。堵转 Iq 最大 15 A 峰值，单次最长 5 s。", "Complete alignment with a free shaft, then lock the rotor mechanically. Locked Iq maximum 15 A peak for up to 5 s."),
+    "values": ("当前给定 / 电机转速 / 实测 Iq / 估算输出转矩 / 折算输出位置", "Command / motor speed / measured Iq / estimated output torque / inferred output position"),
+}
+
+
 _HAN_RE = re.compile(r"[\u3400-\u9fff]")
 
 # Compatibility catalog for the established engineering UI. New product-shell
@@ -42,7 +88,10 @@ _EXACT_EN: Final = {
     "前馈力矩（Nm）": "Torque FF (Nm)",
     "单次脉冲（200 ms）": "Single Pulse (200 ms)",
     "100 Hz 保持": "Hold at 100 Hz",
-    "完成实测标定前禁止前馈力矩": "Torque FF locked until measured calibration",
+    "查询状态（Type 2）": "Query status (Type 2)",
+    "前馈未标定：按名义系数 1.485 Nm/Apk 执行": "Torque FF uncalibrated: nominal conversion 1.485 Nm/Apk",
+    "前馈：使用实测换算系数": "Torque FF: measured conversion active",
+    "前馈：标定状态未知，按名义系数 1.485 Nm/Apk 执行": "Torque FF: calibration unknown; nominal conversion 1.485 Nm/Apk",
     "零位：未设置 | 标定：未知 | MIT 刷新：空闲": "Zero: not set | Calibration: unknown | MIT refresh: idle",
     "请先连接并枚举 CAN 电机。": "Connect and enumerate CAN first.",
     "目标位置离实时反馈太远。": "Target position is too far from live feedback.",

@@ -31,10 +31,12 @@ except ImportError as exc:  # Give a useful GUI-free error when launched directl
 from easymotor.branding import apply_window_icon, configure_windows_app_id
 from easymotor.controllers import WaveformStore
 from easymotor.features.can_parameters import CanParameterPanel
+from easymotor.features.faw_dyno import FawDynoPanel
 from easymotor.features.mit_bench import MitBenchPanel
 from easymotor.features.demo import DemoView
 from easymotor.features.update_dialog import UpdateDialog
 from easymotor.i18n import (
+    FAW_DYNO_TEXT,
     DEFAULT_LANGUAGE,
     LocalizedMessageBox,
     LocalizedStringVar,
@@ -43,6 +45,7 @@ from easymotor.i18n import (
 )
 from easymotor.models.telemetry import TelemetryModel
 from easymotor.protocols.can_motor import (
+    split_id,
     CanFrame,
     MitCommand,
     MODE_CALIBRATING,
@@ -608,6 +611,7 @@ class EasyMotorApp(tk.Tk):
             command=self.open_update_dialog,
         )
         self.update_button.pack(side=tk.LEFT)
+        self.dyno_stop_button = ttk.Button(footer, command=self.stop_motor)
         ttk.Label(
             footer,
             textvariable=self.copyright_var,
@@ -931,8 +935,21 @@ class EasyMotorApp(tk.Tk):
         ).grid(row=1, column=2, padx=(20, 0), pady=(6, 0), sticky="w")
         waveform_frame.columnconfigure(3, weight=1)
 
+        self.can_tools = ttk.Notebook(self.engineer_can_tab)
+        self.can_tools.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        self.can_standard = ttk.Frame(self.can_tools)
+        self.can_tools.add(self.can_standard)
+        self.faw_dyno = FawDynoPanel(
+            self.can_tools, self.language_var.get, lambda: self.can_transport,
+            lambda: (self._parameter_connection_ready() and self._parameter_operation_idle()
+                     and not self.can_parameter_panel.busy and not self.can_fault_latched
+                     and not self.can_detection_active and self.can_node_change_pending is None),
+            self.stop_motor, self._update_control_state, operation_log=self._operation_log,
+        )
+        self.can_tools.add(self.faw_dyno)
+
         self.mit_bench_panel = MitBenchPanel(
-            self.engineer_can_tab,
+            self.can_standard,
             language_getter=self.language_var.get,
             connected_getter=self._parameter_connection_ready,
             feedback_getter=lambda: self._last_can_feedback,
@@ -941,13 +958,14 @@ class EasyMotorApp(tk.Tk):
             save_alignment=self._save_rotor_alignment,
             enable=self.start_motor,
             stop=self.stop_motor,
+            query_status=self._mit_query_status,
             send_once=self._mit_send_once,
             start_hold=self._mit_start_hold,
         )
         self.mit_bench_panel.pack(fill=tk.X, padx=8, pady=(0, 8))
 
         parameter_frame = ttk.LabelFrame(
-            self.engineer_can_tab, text="CAN 参数", padding=10
+            self.can_standard, text="CAN 参数", padding=10
         )
         parameter_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
         self.can_parameter_panel = CanParameterPanel(
@@ -1027,6 +1045,11 @@ class EasyMotorApp(tk.Tk):
     def _translate_engineer_widgets(self) -> None:
         """Translate static engineering labels; raw protocol tokens stay unchanged."""
         self._translate_widget_tree(self.engineer_view)
+        if "faw_dyno" in self.__dict__:
+            english = self.language_var.get() == "en"
+            self.can_tools.tab(self.can_standard, text=FAW_DYNO_TEXT["tab_standard"][int(english)])
+            self.can_tools.tab(self.faw_dyno, text=FAW_DYNO_TEXT["tab_dyno"][int(english)])
+            self.faw_dyno.refresh_language()
         if hasattr(self, "_engineer_tab_titles"):
             english = self.language_var.get() == "en"
             for tab, chinese, translated in self._engineer_tab_titles:
@@ -1128,7 +1151,7 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def show_engineer_mode(self) -> None:
-        if not messagebox.askokcancel(
+        if not self._dyno_active() and not messagebox.askokcancel(
             tr(self.language_var.get(), "advanced_confirm_title"),
             tr(self.language_var.get(), "advanced_confirm"),
             parent=self,
@@ -1138,13 +1161,22 @@ class EasyMotorApp(tk.Tk):
         self.demo_view.pack_forget()
         self.engineer_view.pack(fill=tk.BOTH, expand=True)
         self.app_mode = "engineer"
-        self.engineer_notebook.select(self.engineer_overview_tab)
+        if self._dyno_active():
+            self.engineer_notebook.select(self.engineer_can_tab)
+            self.can_tools.select(self.faw_dyno)
+        else:
+            self.engineer_notebook.select(self.engineer_overview_tab)
         self.geometry("1120x760")
         self.minsize(920, 650)
 
+    def _dyno_active(self) -> bool:
+        panel = self.__dict__.get("faw_dyno")
+        return panel is not None and panel.session is not None
+
     def _motor_activity_active(self) -> bool:
         return bool(
-            self.start_waiting
+            self._dyno_active()
+            or self.start_waiting
             or self.pulse_active
             or self.continuous_active
             or self.motion_command_active
@@ -1158,7 +1190,8 @@ class EasyMotorApp(tk.Tk):
 
     def start_demo_run(self, direction: int, speed_rpm: int, continuous: bool) -> None:
         other_active = bool(
-            self.start_waiting
+            self._dyno_active()
+            or self.start_waiting
             or self.pulse_active
             or self.continuous_active
             or self.stop_pending
@@ -1217,7 +1250,8 @@ class EasyMotorApp(tk.Tk):
             )
             return
         other_active = bool(
-            self.start_waiting
+            self._dyno_active()
+            or self.start_waiting
             or self.pulse_active
             or self.continuous_active
             or self.stop_pending
@@ -1320,6 +1354,8 @@ class EasyMotorApp(tk.Tk):
             text = tr(language, "connect_first")
         elif self.stop_pending:
             text = tr(language, "stopping")
+        elif self._dyno_active():
+            text = "FAW test in progress" if language == "en" else "FAW 测试进行中"
         elif self.start_waiting or self.demo_service.phase == DemoPhase.PREPARING:
             text = tr(language, "preparing")
         elif self.interactive_demo is not None:
@@ -1401,6 +1437,17 @@ class EasyMotorApp(tk.Tk):
             self.engineer_can_status_var.set(text)
         if hasattr(self, "can_parameter_panel"):
             self.can_parameter_panel.refresh_state()
+        if "dyno_stop_button" in vars(self):
+            dyno_active = self._dyno_active()
+            if dyno_active:
+                self.dyno_stop_button.configure(text="Stop FAW test" if language == "en" else "停止 FAW 测试")
+                if not self.dyno_stop_button.winfo_manager():
+                    self.dyno_stop_button.pack(side=tk.LEFT, after=self.update_button, padx=8)
+            elif self.dyno_stop_button.winfo_manager():
+                self.dyno_stop_button.pack_forget()
+            for action, button in self.mit_bench_panel.buttons.items():
+                if action != "disable":
+                    button.state(["disabled"] if dyno_active or self.stop_pending else ["!disabled"])
 
     def on_language_changed(self) -> None:
         self.title(window_title(tr(self.language_var.get(), "app_title")))
@@ -1810,6 +1857,8 @@ class EasyMotorApp(tk.Tk):
         if self.can_transport is not None and self.__dict__.get("encoder_debug_active", False):
             self._stop_encoder_debug()
         activity_before_disconnect = self._motor_activity_active()
+        if self._dyno_active():
+            self.faw_dyno.cancel("CAN disconnected")
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
         if hasattr(self, "can_parameter_panel"):
@@ -2105,6 +2154,16 @@ class EasyMotorApp(tk.Tk):
         self.after(next_interval, self._process_rx_queue)
 
     def _handle_can_frame(self, frame: CanFrame) -> None:
+        if self._dyno_active():
+            session = self.faw_dyno.session
+            kind, source, target = split_id(frame.arbitration_id)
+            if kind in (0, 2, 17, 21) and (source & 255) != session.node:
+                return
+            if kind == 0:
+                # A queued discovery response cannot retarget an active test.
+                return
+            if self.faw_dyno.receive(frame):
+                return
         if self.can_parameter_panel.handle_frame(frame):
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             self.can_parameter_panel.refresh_state()
@@ -2198,10 +2257,18 @@ class EasyMotorApp(tk.Tk):
             if feedback.temperature_c > 0.0 or self.motor_temperature_c is not None:
                 self.motor_temperature_c = feedback.temperature_c
             self._last_can_feedback = feedback
-            self.mit_bench_panel.update_feedback(feedback)
-            self._render_temperature_text()
             now = time.monotonic()
             self.can_last_feedback_time = now
+            # The dyno session already processed this frame and its watchdogs.
+            # Refresh widgets at display rate during steady RUN, but handle
+            # transitions, faults and all stop handling immediately.
+            if (self._dyno_active() and self.faw_dyno.session.phase == "run"
+                    and self.mci_state == 6 and feedback.mode == MODE_MOTOR
+                    and not feedback.faults and not self.stop_pending
+                    and now - self.can_last_feedback_log_time < 0.25):
+                return
+            self.mit_bench_panel.update_feedback(feedback)
+            self._render_temperature_text()
             if now - self.can_last_feedback_log_time >= 0.25:
                 self.can_last_feedback_log_time = now
                 self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
@@ -2636,7 +2703,8 @@ class EasyMotorApp(tk.Tk):
         connected = self.serial_port is not None
         active = self.encoder_debug_active
         faulted = self.encoder_debug_faulted
-        available = connected and self.encoder_debug_supported is True and self.encoder_debug_sync_mode is None
+        available = (connected and self.encoder_debug_supported is True
+                     and self.encoder_debug_sync_mode is None and not self._dyno_active())
         stop_enabled = available or (connected and self.encoder_debug_sync_mode == "stop")
         quick_stop = self.__dict__.get("encoder_debug_quick_stop_button")
         if quick_stop is not None:
@@ -2741,7 +2809,7 @@ class EasyMotorApp(tk.Tk):
         self.encoder_debug_state_var.set("编码器调试: 启动未确认，正在停止")
 
     def _stop_encoder_debug(self) -> None:
-        if self.serial_port is None:
+        if self.serial_port is None or (self._dyno_active() and not self.encoder_debug_active):
             return
         # In FAULT this acknowledges only the diagnostic session; the
         # controller's motor/protection faults are never cleared here.
@@ -2757,7 +2825,7 @@ class EasyMotorApp(tk.Tk):
 
     def _toggle_encoder_debug_print(self) -> None:
         enabled = bool(self.encoder_debug_print_var.get())
-        if (self.serial_port is None or self.streaming or self.encoder_debug_stopping
+        if (self.serial_port is None or self.streaming or self.encoder_debug_stopping or self._dyno_active()
                 or self.encoder_debug_supported is not True or self.encoder_debug_sync_mode is not None
                 or (self.encoder_debug_active and not self.encoder_debug_owned)):
             self.encoder_debug_print_var.set(self.encoder_debug_printing)
@@ -3375,9 +3443,9 @@ class EasyMotorApp(tk.Tk):
             path = os.path.join(
                 folder, "log_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".txt"
             )
-            content = self.log.get("1.0", tk.END)
             with open(path, "w", encoding="utf-8") as handle:
-                handle.write(content)
+                for channel, _, timestamp, source in self._log_entries:
+                    handle.write(f"[{timestamp}] [{channel.upper()}] {self._ui(source)}")
             self._append_log("event", f"日志已导出: {path}\n")
         except (OSError, tk.TclError) as exc:
             self._append_log("error", f"日志导出失败: {exc}\n")
@@ -3649,6 +3717,8 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
+        if self._dyno_active():
+            return False
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             self._append_log("error", "Stop encoder diagnostics before CAN motion.\n")
@@ -3770,6 +3840,8 @@ class EasyMotorApp(tk.Tk):
             return
 
     def send_speed(self, value: int) -> bool:
+        if self._dyno_active():
+            return False
         if (self.can_transport is None or self.__dict__.get("encoder_debug_active", False)
                 or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
@@ -3875,7 +3947,18 @@ class EasyMotorApp(tk.Tk):
         )
         self._operation_log("event", "Zero requested.\n")
 
+    def _mit_query_status(self) -> None:
+        """Ask for one Type-2 snapshot without touching enable or run mode."""
+        transport = self.can_transport
+        if transport is None or not self._parameter_connection_ready():
+            raise RuntimeError("CAN is not connected and enumerated")
+        transport.query_status()
+        self._append_log("tx", "CAN Type 2 status query sent.\n", "can")
+        self._operation_log("tx", "Status query sent.\n")
+
     def _mit_send_once(self, command: MitCommand) -> None:
+        if self._dyno_active():
+            raise RuntimeError("Stop the FAW dynamometer test first")
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             raise RuntimeError("stop encoder diagnostics before CAN motion")
@@ -3884,6 +3967,11 @@ class EasyMotorApp(tk.Tk):
             raise RuntimeError("CAN is not connected and enumerated")
         if self.pending_mit_single_command is not None or self.start_waiting:
             raise RuntimeError("MIT single pulse is already preparing")
+        # Make MIT the active run mode explicitly: a speed-mode demo or another
+        # tool may have left run_mode=2, and the drive would then ignore Type-1
+        # frames without any visible error.
+        transport.select_mit_mode()
+        self.demo_speed_mode_selected = False
         if self.mci_state == 0:
             self.pending_mit_single_command = command
             if not self.start_motor():
@@ -3921,11 +4009,15 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor()
 
     def _mit_start_hold(self, command: MitCommand) -> None:
+        if self._dyno_active():
+            raise RuntimeError("Stop the FAW dynamometer test first")
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             raise RuntimeError("stop encoder diagnostics before CAN motion")
         if self.can_transport is None or self.mci_state != 6:
             raise RuntimeError("enable the motor and wait for MOTOR feedback first")
+        self.can_transport.select_mit_mode()
+        self.demo_speed_mode_selected = False
         self.can_transport.command_mit(command)
         self.motion_command_active = True
         self.can_command_refresher.stop()
@@ -4041,6 +4133,10 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def stop_motor(self) -> None:
+        if self._dyno_active():
+            if self.faw_dyno.session.configured:
+                self.demo_speed_mode_selected = True
+            self.faw_dyno.cancel()
         if self.__dict__.get("encoder_debug_active", False):
             self._stop_encoder_debug()
         self.can_command_refresher.stop()
@@ -4063,6 +4159,7 @@ class EasyMotorApp(tk.Tk):
         self.can_stop_not_before = time.monotonic() + 0.3
         self._operation_log("event", "Stop requested.\n")
         self._send_stop_attempt()
+        self._update_control_state()
 
     def _send_stop_attempt(self) -> None:
         if not self.stop_pending or not self.connected:
@@ -4128,6 +4225,9 @@ class EasyMotorApp(tk.Tk):
             channel = "app"
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         self._log_entries.append((channel, tag, timestamp, text))
+        panel = self.__dict__.get("faw_dyno")
+        if panel is not None:
+            panel.observe_log(channel, tag, timestamp, text)
         line = f"[{timestamp}] [{channel.upper()}] {self._ui(text)}"
         self._append_log_widget(self.log_widgets["all"], tag, line)
         self._append_log_widget(self.log_widgets[channel], tag, line)
@@ -4146,7 +4246,7 @@ class EasyMotorApp(tk.Tk):
             try:
                 widget.configure(state=tk.NORMAL)
                 widget.delete("1.0", tk.END)
-                for source_channel, tag, timestamp, source in self._log_entries:
+                for source_channel, tag, timestamp, source in self._log_entries[-5000:]:
                     if channel != "all" and channel != source_channel:
                         continue
                     widget.insert(
@@ -4162,7 +4262,7 @@ class EasyMotorApp(tk.Tk):
             try:
                 self.log_popup_text.configure(state=tk.NORMAL)
                 self.log_popup_text.delete("1.0", tk.END)
-                for channel, tag, timestamp, source in self._log_entries:
+                for channel, tag, timestamp, source in self._log_entries[-5000:]:
                     self.log_popup_text.insert(
                         tk.END,
                         f"[{timestamp}] [{channel.upper()}] {self._ui(source)}",
@@ -4177,6 +4277,9 @@ class EasyMotorApp(tk.Tk):
     def _append_log_widget(widget: tk.Text, tag: str, text: str) -> None:
         widget.configure(state=tk.NORMAL)
         widget.insert(tk.END, text, tag)
+        # Keep the Tk display bounded; Export Log uses the full session list.
+        if int(widget.index("end-1c").split(".")[0]) > 5500:
+            widget.delete("1.0", "501.0")
         widget.see(tk.END)
         widget.configure(state=tk.DISABLED)
 
@@ -4346,13 +4449,14 @@ class EasyMotorApp(tk.Tk):
                 and transport is not None
                 and self.can_uid is not None
                 and not self.can_parameter_panel.long_run.running
+                and not self._dyno_active()
                 and not self.start_waiting
                 and not self.stop_pending
             ):
                 indices = (0x3005, 0x3006, 0x7032, 0x7033, 0x7029, 0x701A)
                 index = indices[self._temperature_poll_index % len(indices)]
                 self._temperature_poll_index += 1
-                transport.send(build_parameter_read(index))
+                transport.send(build_parameter_read(index, transport.node_id, transport.host_id))
         except (OSError, RuntimeError, ValueError, serial.SerialException) as exc:
             self._append_log("error", f"CAN temperature read failed: {exc}\n", "can")
         finally:

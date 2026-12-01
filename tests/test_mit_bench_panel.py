@@ -55,6 +55,49 @@ class MitBenchZeroTests(unittest.TestCase):
         self.assertTrue(panel.zero_valid)
         self.assertFalse(panel._zero_requested)
 
+    def test_calibration_readback_keeps_typed_torque(self):
+        set_values: list[str] = []
+        panel = SimpleNamespace(
+            calibrated=None,
+            torque_var=SimpleNamespace(set=set_values.append),
+            _render_status=lambda: None,
+        )
+
+        MitBenchPanel.set_calibrated(panel, False)
+
+        self.assertFalse(panel.calibrated)
+        self.assertEqual(set_values, [])
+
+    def test_status_note_names_the_conversion_in_use(self):
+        def render(calibrated):
+            notes: list[dict] = []
+            panel = SimpleNamespace(
+                zero_valid=True,
+                calibrated=calibrated,
+                holding=False,
+                measured_iq=None,
+                alignment_valid=None,
+                status_var=SimpleNamespace(set=lambda value: None),
+                alignment_status_var=SimpleNamespace(set=lambda value: None),
+                torque_note_label=SimpleNamespace(
+                    configure=lambda **kwargs: notes.append(kwargs)
+                ),
+                _language_getter=lambda: "en",
+                _text=lambda key: key,
+            )
+            MitBenchPanel._render_status(panel)
+            return notes[0]
+
+        self.assertEqual(
+            render(True)["text"], "torque_note_measured"
+        )
+        self.assertEqual(
+            render(False)["text"], "torque_note_nominal"
+        )
+        self.assertEqual(
+            render(None)["text"], "torque_note_unknown"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

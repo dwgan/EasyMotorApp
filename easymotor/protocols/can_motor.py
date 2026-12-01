@@ -89,6 +89,7 @@ class FaultReport:
 PARAMETERS: Final = (
     Parameter(0x3005, "mcuTemp", "int16"),
     Parameter(0x3006, "motorTemp", "int16"),
+    Parameter(0x3042, "Kt_Nm_per_Apk", "float"),
     Parameter(0x7005, "run_mode", "uint8", True, allowed_values=(0,)),
     Parameter(0x7006, "iq_ref", "float"),
     Parameter(0x700A, "spd_ref", "float"),
@@ -166,6 +167,21 @@ def split_id(arbitration_id: int) -> tuple[int, int, int]:
 
 def build_device_id_request(node_id: int = 0x7F, host_id: int = 0xFD) -> CanFrame:
     return CanFrame(make_id(0, host_id, node_id), bytes(8))
+
+
+def build_status_query(node_id: int = 0x7F, host_id: int = 0xFD) -> CanFrame:
+    """Build the host-to-motor Type-2 status poll seen on stock RS04 drives.
+
+    The payload is the canonical ``01 00 00 00 00 00 00 00``.  The drive
+    answers with one normal Type-2 feedback frame and changes no enable state,
+    run mode or active-report configuration, so the poll is safe while IDLE and
+    while waiting for Type 3 to reach MOTOR.  Firmware built before 2026-12
+    only answered the canonical payload; the current firmware answers every
+    Type-2 frame addressed to the node.
+    """
+    if not 0 <= node_id <= 0x7F:
+        raise ValueError("motor node ID must be 0..127")
+    return CanFrame(make_id(2, host_id, node_id), bytes((1,)) + bytes(7))
 
 
 def build_enable(node_id: int = 0x7F, host_id: int = 0xFD) -> CanFrame:
@@ -254,6 +270,14 @@ def build_mit_control(command: MitCommand, node_id: int = 0x7F) -> CanFrame:
     wire ranges; the firmware independently enforces the same limits.  A
     target step is checked by the UI against live feedback because it is
     stateful.
+
+    Torque feed-forward is always sent.  The drive adds it to the MIT torque
+    sum and converts it with its Nm/Iq mapping: the measured bidirectional
+    slopes once ``0x7032`` reads 1, otherwise the datasheet nominal
+    ``2.1 Nm/Arms / sqrt(2) = 1.485 Nm/Apk`` (``0x3042``).  Firmware built
+    before 2026-12 rejected the whole frame while uncalibrated, so a bench that
+    sees no motion for a nonzero feed-forward should re-check ``0x7032`` and
+    which firmware image is on the drive.
     """
     import math
 
@@ -276,8 +300,8 @@ def build_mit_control(command: MitCommand, node_id: int = 0x7F) -> CanFrame:
         raise ValueError("MIT Kp exceeds the official RS04 limit")
     if not 0.0 <= command.kd <= MIT_MAX_KD:
         raise ValueError("MIT Kd exceeds the official RS04 limit")
-    if abs(command.torque_nm) > 0.001:
-        raise ValueError("MIT torque feed-forward is locked until calibration")
+    if not TORQUE_MIN_NM <= command.torque_nm <= TORQUE_MAX_NM:
+        raise ValueError("MIT torque exceeds the RS04 wire range")
 
     torque_raw = _encode_u16(command.torque_nm, TORQUE_MIN_NM, TORQUE_MAX_NM)
     payload = struct.pack(
