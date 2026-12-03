@@ -32,7 +32,12 @@ class UpdateDialog(tk.Toplevel):
         self._language_getter = language_getter
         self.current_version = current_version
         self._on_install_ready = on_install_ready
-        self.client = GitHubReleaseClient()
+        # Created on the worker thread: the HTTPS client configures an SSL
+        # context, which can fail in a frozen build (for example when the
+        # interpreter's CA bundle is not bundled). A construction failure must
+        # be reported in the dialog status instead of aborting __init__ and
+        # leaving an empty toplevel behind.
+        self.client: GitHubReleaseClient | None = None
         self.release: UpdateRelease | None = None
         self.cancel_event = threading.Event()
         self.worker_active = False
@@ -78,6 +83,17 @@ class UpdateDialog(tk.Toplevel):
         if self.release is not None:
             self._show_release(self.release)
 
+    def _fetch_release(self) -> tuple[GitHubReleaseClient, UpdateRelease]:
+        """Create the HTTPS client and fetch the latest release.
+
+        Kept separate from ``__init__`` so that a client-construction failure
+        (a frozen build without the interpreter's CA blocklist, for example)
+        is reported in the dialog status instead of aborting the constructor
+        and leaving an empty toplevel behind.
+        """
+        client = GitHubReleaseClient()
+        return client, client.fetch_latest()
+
     def _start_check(self) -> None:
         if self.worker_active:
             return
@@ -87,16 +103,18 @@ class UpdateDialog(tk.Toplevel):
 
         def worker() -> None:
             try:
-                release = self.client.fetch_latest()
+                client, release = self._fetch_release()
             except Exception as exc:
                 self.after(0, self._check_failed, exc)
                 return
-            self.after(0, self._check_complete, release)
+            self.after(0, self._check_complete, client, release)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _check_complete(self, release: UpdateRelease) -> None:
+    def _check_complete(self, client: GitHubReleaseClient,
+                        release: UpdateRelease) -> None:
         self.worker_active = False
+        self.client = client
         self.release = release
         self._show_release(release)
 
@@ -154,7 +172,10 @@ class UpdateDialog(tk.Toplevel):
 
         def worker() -> None:
             try:
-                path = self.client.download(
+                client = self.client
+                if client is None:
+                    client = GitHubReleaseClient()
+                path = client.download(
                     release, destination, progress=progress, cancel=self.cancel_event
                 )
                 validate_easymotor_executable(path, release.version)

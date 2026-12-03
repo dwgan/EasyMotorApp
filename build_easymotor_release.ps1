@@ -245,6 +245,15 @@ VSVersionInfo(
     }
 
     $addData = "$iconPath$([IO.Path]::PathSeparator)."
+    # A patched local interpreter may load an extra CA blocklist from its ssl
+    # module directory on every SSLContext creation. Bundle it into the frozen
+    # build as well, otherwise every HTTPS request fails with FileNotFoundError
+    # and the update dialog stays empty. A stock interpreter reports no path.
+    $sslCaProbe = "import os, ssl; p = os.path.join(os.path.dirname(ssl.__file__), 'codex-rejected-cas.pem'); print(p if os.path.isfile(p) else '')"
+    $sslCaFile = (Invoke-PythonCapture @("-c", $sslCaProbe) | Select-Object -First 1)
+    if ($null -ne $sslCaFile) {
+        $sslCaFile = $sslCaFile.Trim()
+    }
     $pyInstallerArguments = @(
         "-m", "PyInstaller",
         "--noconfirm",
@@ -260,6 +269,10 @@ VSVersionInfo(
         "--workpath", $workPath,
         "--specpath", $specPath
     )
+    if (-not [string]::IsNullOrWhiteSpace($sslCaFile)) {
+        Write-Host "[INFO] Bundling interpreter CA blocklist: $sslCaFile" -ForegroundColor Cyan
+        $pyInstallerArguments += @("--add-data", "$sslCaFile$([IO.Path]::PathSeparator).")
+    }
     if ($Clean) {
         $pyInstallerArguments += "--clean"
     }

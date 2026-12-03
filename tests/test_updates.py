@@ -54,6 +54,34 @@ def manifest_payload(data: bytes) -> dict[str, object]:
 
 
 class UpdateContractTests(unittest.TestCase):
+    def test_update_dialog_defers_https_client_creation(self):
+        """A client failure must reach the status line, not blank the window.
+
+        The HTTPS client configures an SSL context when it is built. In a
+        frozen build without the interpreter's CA blocklist that raised
+        FileNotFoundError inside UpdateDialog.__init__, leaving an empty
+        toplevel and no update option.
+        """
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "easymotor/features/update_dialog.py"
+        ).read_text(encoding="utf-8")
+        init_body = source.split("def __init__", 1)[1].split("def ", 1)[0]
+        self.assertNotIn("GitHubReleaseClient()", init_body)
+        self.assertIn("self.client: GitHubReleaseClient | None = None", init_body)
+
+    def test_fetch_release_propagates_client_construction_failure(self):
+        from types import SimpleNamespace
+
+        from easymotor.features import update_dialog
+
+        dialog = SimpleNamespace()
+        with mock.patch.object(
+            update_dialog, "GitHubReleaseClient", side_effect=FileNotFoundError("ca")
+        ):
+            with self.assertRaises(FileNotFoundError):
+                update_dialog.UpdateDialog._fetch_release(dialog)
+
     def test_release_note_markdown_is_converted_to_styled_runs(self):
         runs = inline_runs("Added **safe update** and [details](https://github.com/dwgan/EasyMotorApp).")
         rendered = "".join(run[0] for run in runs)
