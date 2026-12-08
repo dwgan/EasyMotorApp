@@ -758,7 +758,7 @@ class EasyMotorApp(tk.Tk):
         self.advanced_can_port_combo.grid(row=0, column=1, padx=(0, 6))
         self.listen_only_var = tk.BooleanVar(value=False)
         self.listen_only_check = ttk.Checkbutton(can_connection, text="仅监听", variable=self.listen_only_var)
-        self.listen_only_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
+        self.listen_only_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
         self.advanced_can_refresh_button = ttk.Button(
             can_connection, text="刷新", command=self.refresh_ports
         )
@@ -778,7 +778,7 @@ class EasyMotorApp(tk.Tk):
             row=0, column=6, padx=(12, 0), sticky="w"
         )
         ttk.Label(can_connection, text="新 CAN ID").grid(
-            row=1, column=0, pady=(8, 0), sticky="w"
+            row=2, column=0, pady=(8, 0), sticky="w"
         )
         self.advanced_can_node_id_spinbox = ttk.Spinbox(
             can_connection,
@@ -788,19 +788,19 @@ class EasyMotorApp(tk.Tk):
             width=7,
         )
         self.advanced_can_node_id_spinbox.grid(
-            row=1, column=1, pady=(8, 0), sticky="w"
+            row=2, column=1, pady=(8, 0), sticky="w"
         )
         self.advanced_can_set_id_button = ttk.Button(
             can_connection, text="设置 CAN ID", command=self.set_detected_can_id
         )
         self.advanced_can_set_id_button.grid(
-            row=1, column=2, padx=(0, 12), pady=(8, 0)
+            row=2, column=2, padx=(0, 12), pady=(8, 0)
         )
         ttk.Label(
             can_connection,
             text="设置 ID 会在验证成功后自动写入 Flash；掉电重启后请重新检测。",
             foreground=WARNING_TEXT,
-        ).grid(row=1, column=3, columnspan=4, padx=(12, 0), pady=(8, 0), sticky="w")
+        ).grid(row=2, column=3, columnspan=4, padx=(12, 0), pady=(8, 0), sticky="w")
         ttk.Label(
             can_connection,
             textvariable=self.can_feedback_var,
@@ -808,7 +808,7 @@ class EasyMotorApp(tk.Tk):
             anchor="w",
             font=("Consolas", 10),
         ).grid(
-            row=2, column=0, columnspan=7, pady=(10, 0), sticky="w"
+            row=3, column=0, columnspan=7, pady=(10, 0), sticky="w"
         )
         ttk.Label(
             can_connection,
@@ -817,7 +817,7 @@ class EasyMotorApp(tk.Tk):
             anchor="w",
             font=("Consolas", 10),
         ).grid(
-            row=3, column=0, columnspan=7, pady=(5, 0), sticky="w"
+            row=4, column=0, columnspan=7, pady=(5, 0), sticky="w"
         )
         can_connection.columnconfigure(7, weight=1)
 
