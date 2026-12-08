@@ -52,6 +52,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_easymotor_releas
 `build/` 仅保存 PyInstaller 中间文件；可交付物位于 `release/`。默认不会生成 onedir 文件夹、ZIP
 或校验和旁文件，因此每个版本的默认交付物只有一个 EXE。
 
+## 通过 USB-CAN 升级 RS04 固件
+
+进入 **高级模式 → CAN 控制 → 固件升级**。使用主界面已连接的 USB-CAN 完成节点检测，停机后点击 **读取设备**，核对节点 ID、UID 和当前版本。点击 **选择 BIN…** 选取与该设备配套的本地签名固件，再点击 **升级固件**。进度条显示设备已确认的字节数；设备重启后，页面会再次核对 UID 和 App 版本。
+
+此页支持已首装 EasyBootLoader 的 DisGaN RS04、1 mΩ、40 kHz 板。Windows 客户端内置本台架对应的公开验签密钥，可离线升级。传输断开后，重新连接并读取同一台设备，选择同一 BIN 即可重试。
+
+常规升级选择 App BIN 并保留参数。勾选 **擦除 App 和配置** 后，支持该命令的 Bootloader 验签 App、清理整个 App 执行区和两页配置，并在节点 127 重启。Bootloader 保留。此选项会清除节点 ID、标定和关节零位。
+
+## 测功机
+
+在高级模式的 CAN 控制区选择「测功机」，按实际设备选择 FAW（18∶1）或 RS04（9∶1）。开始前先读回测功协议型号，匹配后才配置限流和使能。FAW 使用原测功固件；RS04 的 1 mΩ 双 AS5047P 板使用独立的 RS04-Dyno App BIN。两个型号都支持定速、定位置、定转矩、三角轨迹和限时堵转。限流输入和速度换算按型号执行。RS04 速度范围为 ±100 电机 rpm，速度模式上限为 0.70 A 相 RMS 等效值，位置及转矩模式为 21.22 A 相 RMS 等效值，堵转为 1 A Iq 峰值、最多 5 秒。
+
 ## GitHub 手动更新
 
 演示模式和高级模式底部都提供“检查更新 / Check for updates”。EasyMotor 只在用户点击时访问公开的

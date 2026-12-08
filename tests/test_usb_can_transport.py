@@ -1,4 +1,5 @@
 import queue
+import threading
 import unittest
 
 from easymotor.protocols.can_motor import AtFrameDecoder
@@ -33,6 +34,69 @@ class FakeSerial:
 
 
 class UsbCanTransportTests(unittest.TestCase):
+    def test_disconnect_cancels_read_before_closing_windows_handle(self):
+        active = threading.Event()
+        wake = threading.Event()
+        order = []
+
+        class BlockingSerial(FakeSerial):
+            def read(self, _size):
+                active.set()
+                wake.wait(2)
+                order.append("read returned")
+                return b""
+
+            def cancel_read(self):
+                order.append("cancel")
+                wake.set()
+
+            def close(self):
+                order.append("close")
+                super().close()
+
+        transport = UsbCanMotorTransport(queue.Queue(), serial_factory=BlockingSerial)
+        transport.connect("SIMULATED")
+        channel = transport.acquire_firmware_channel()
+        self.assertTrue(active.wait(1))
+        transport.close()
+        self.assertEqual(order, ["cancel", "read returned", "close"])
+        self.assertTrue(channel.closed.is_set())
+        self.assertFalse(transport.connected)
+
+    def test_slow_disconnected_reader_releases_only_its_own_handle(self):
+        active = threading.Event()
+        wake = threading.Event()
+        closed = threading.Event()
+
+        class StalledSerial(FakeSerial):
+            def read(self, _size):
+                active.set()
+                wake.wait(3)
+                return b""
+
+            def cancel_read(self):
+                raise OSError("adapter unplugged")
+
+            def close(self):
+                closed.set()
+                super().close()
+
+        devices = [StalledSerial(), FakeSerial()]
+        transport = UsbCanMotorTransport(queue.Queue(), serial_factory=lambda **kw: devices.pop(0))
+        transport.connect("FIRST")
+        self.assertTrue(active.wait(1))
+        try:
+            transport.close()
+            self.assertFalse(closed.is_set())
+            transport.connect("SECOND")
+            wake.set()
+            self.assertTrue(closed.wait(1))
+            self.assertTrue(transport.connected)
+            transport.enumerate()
+        finally:
+            wake.set()
+            transport.close()
+
     def test_enumeration_probe_does_not_change_motion_target(self):
         events = queue.Queue()
         instances = []
