@@ -31,7 +31,7 @@ TEXT = {
         "maintenance": "Show Maintenance",
         "read_alignment": "Read Alignment Status",
         "save_alignment": "Save Rotor Alignment",
-        "torque_note_nominal": "Torque FF uncalibrated: nominal conversion 1.485 Nm/Apk",
+        "torque_note_nominal": "No measured torque calibration. Torque feed-forward requires a valid motor Kt or a measured calibration.",
         "torque_note_measured": "Torque FF: measured conversion active",
         "torque_note_unknown": "Torque FF: calibration unknown; nominal conversion 1.485 Nm/Apk",
         "status": "Zero: not set | Calibration: unknown | MIT refresh: idle",
@@ -55,7 +55,7 @@ TEXT = {
         "maintenance": "显示维护操作",
         "read_alignment": "读取对齐状态",
         "save_alignment": "保存转子对齐",
-        "torque_note_nominal": "前馈未标定：按名义系数 1.485 Nm/Apk 执行",
+        "torque_note_nominal": "未启用实测转矩标定。转矩前馈需有有效的电机 Kt 或实测标定。",
         "torque_note_measured": "前馈：使用实测换算系数",
         "torque_note_unknown": "前馈：标定状态未知，按名义系数 1.485 Nm/Apk 执行",
         "status": "零位：未设置 | 标定：未知 | MIT 刷新：空闲",
@@ -340,7 +340,7 @@ class MitBenchPanel(ttk.LabelFrame):
             )
         if self.measured_iq is not None:
             live += f" iq={self.measured_iq: .3f} A"
-        prefixes = ("零位", "标定", "MIT 刷新") if language == "zh" else ("Zero", "Calibration", "MIT refresh")
+        prefixes = ("关节零位", "实测转矩标定", "MIT 刷新") if language == "zh" else ("Joint zero", "Measured torque calibration", "MIT refresh")
         self.status_var.set(f"{prefixes[0]}: {zero} | {prefixes[1]}: {calibration} | {prefixes[2]}: {refresh}{live}")
         if self.alignment_valid is None:
             alignment = "未知" if language == "zh" else "unknown"

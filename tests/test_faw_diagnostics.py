@@ -47,7 +47,7 @@ class FawDiagnosticsTests(unittest.TestCase):
         response = CanFrame(make_id(17, 127 | 256, 253), struct.pack("<H2xI", 0x7040, 0))
         panel.receive(response)
         meta, samples, events = self.read_zip()
-        self.assertEqual(meta["reason"], "FAW dyno firmware required (0x7040)")
+        self.assertEqual(meta["reason"], "Matching dynamometer firmware required (0x7040)")
         self.assertEqual(meta["sample_count"], 0)
         self.assertEqual(samples, [])
         self.assertEqual(meta["can_node_id"], 127)

@@ -10,7 +10,7 @@ from easymotor.services.faw_dyno import DynoSession, KINDS, MAX_IQ, MODES, TestP
 
 
 def profile(mode="speed", **changes):
-    values = dict(target=1, second=2, period=1, duration=2, peak_cap=15 if mode == "locked" else MAX_IQ,
+    values = dict(target=1, second=2, period=1, duration=2, peak_cap=22 if mode == "locked" else MAX_IQ,
                   acceleration=300, kp=1, kd=0)
     return TestProfile(mode=mode, **(values | changes))
 
@@ -126,7 +126,7 @@ class DynoTests(unittest.TestCase):
         session.tick(1)
         self.assertEqual(split_id(self.io.send.call_args.args[0].arbitration_id), (17, 253, 21))
         self.assertFalse(session.receive(self.reply(0x7040, 0x46415701, node=22), 1))
-        with self.assertRaisesRegex(RuntimeError, "FAW dyno firmware"):
+        with self.assertRaisesRegex(RuntimeError, "Matching dynamometer firmware"):
             session.receive(self.reply(0x7040, 0), 1)
         self.io.enable.assert_not_called()
         self.assertEqual(self.io.send.call_count, 1)
@@ -149,11 +149,11 @@ class DynoTests(unittest.TestCase):
                     self.assertTrue({0x7042, 0x700A} <= writes)
                 else:
                     self.assertIn(1, types)
-                    self.assertIn(0x7029 if mode == "position_track" else 0x7032, reads)
+                    self.assertIn(0x7029 if mode in ("position", "position_track") else 0x7032, reads)
                 for index, value in ((0x7043, 7), (0x701A, 0.0), (0x701B, 0.0), (0x7047, 0.0)):
                     session.receive(self.reply(index, value), 2.0)
                 session.last_send = session.last_feedback = 2.0
-                self.assertTrue(session.tick(2.05))
+                self.assertEqual(session.tick(2.05), mode != "position")
 
     def test_signed_calibrated_torque_and_uncalibrated_rejection(self):
         session = self.begin("torque_track")
@@ -169,13 +169,25 @@ class DynoTests(unittest.TestCase):
         for index, expected, _ in list(session.checks):
             session.tick(0)
             if index == 0x7032:
-                with self.assertRaisesRegex(RuntimeError, "Calibrate torque"):
-                    session.receive(self.reply(index, 0), 0)
+                session.receive(self.reply(index, 0), 0)
+                session.tick(0)
+                with self.assertRaisesRegex(RuntimeError, "Kt"):
+                    session.receive(self.reply(0x7050, 0), 0)
                 break
             session.receive(self.reply(index, expected or 0), 0)
         self.io.enable.assert_not_called()
         self.assertTrue(all(split_id(c.args[0].arbitration_id)[0] == 17
                             for c in self.io.send.call_args_list))
+
+    def test_fixed_position_uses_joint_zero_and_mit_gains(self):
+        p = profile("position", target=-1.25, kp=2, kd=0.5)
+        p.validate()
+        self.assertEqual(p.setpoint(1.25), -1.25)
+        from easymotor.protocols.can_motor import MitCommand, build_mit_control
+        self.assertEqual(p.motion_frame(p.target, 21, 253),
+                         build_mit_control(MitCommand(position_rad=-1.25, kp=2, kd=0.5), 21))
+        with self.assertRaises(ValueError):
+            profile("position", kp=0).validate()
 
     def test_feedback_full_speed_rms_stale_and_reject(self):
         session = self.begin("speed")
@@ -206,6 +218,34 @@ class DynoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Readback mismatch"):
             session.receive(self.reply(0x7018, 11), 0)
 
+    def test_hold_requires_continuous_settled_feedback(self):
+        session = self.begin("position")
+        for now, angle, finished in ((1, 0, False), (2, 1, False), (2.4, 1, False),
+                                     (3, 0, False), (4, 1, False), (4.4, 1, False),
+                                     (6.3, 1, False), (6.5, 1, True)):
+            for index, value in ((0x7043, 7), (0x701A, 0), (0x701B, 0), (0x7047, angle)):
+                session.receive(self.reply(index, value), now)
+            session.last_send = session.last_feedback = now
+            self.assertEqual(session.tick(now), finished)
+
+    def test_rs04_identity_speed_units_and_limits(self):
+        from easymotor.services.faw_dyno import RS04
+        p = profile("speed", motor=RS04, target=90, peak_cap=0.9, acceleration=10)
+        session = DynoSession(self.io, p, 0)
+        session.tick(0)
+        with self.assertRaisesRegex(RuntimeError, "firmware required"):
+            session.receive(self.reply(0x7040, 0x46415701), 0.01)
+        self.io.enable.assert_not_called()
+        session.receive(self.reply(0x7040, RS04.protocol_id), 0.02)
+        frame = p.motion_frame(90, 21, 253)
+        output_speed = struct.unpack_from("<f", frame.data, 4)[0]
+        self.assertAlmostEqual(output_speed, math.tau / 6, places=6)
+        session.phase = "run"
+        session.receive(self.reply(0x701B, output_speed), 1)
+        self.assertAlmostEqual(session.velocity, 90, places=4)
+        with self.assertRaises(ValueError):
+            profile("speed", motor=RS04, target=101, peak_cap=0.9, acceleration=10).validate()
+
     def test_axis_scaling_trajectory_and_validation(self):
         p = profile("speed_track", target=0, second=3000, period=2)
         p.validate()
@@ -213,11 +253,11 @@ class DynoTests(unittest.TestCase):
             self.assertEqual(p.setpoint(t), value)
         frame = p.motion_frame(3000, 21, 253)
         self.assertAlmostEqual(struct.unpack_from("<f", frame.data, 4)[0], 3000 / MOTOR_RPM_PER_RAD_S, places=5)
-        profile("locked", peak_cap=15, target=-15).validate()
-        for invalid in (profile("locked", peak_cap=15.01), profile("locked", target=15.01),
+        profile("locked", peak_cap=22, target=-22).validate()
+        for invalid in (profile("locked", peak_cap=22.01), profile("locked", target=22.01),
                         profile("locked", duration=5.01), profile(target=3001),
                         profile("position_track", second=13), profile(target=math.nan),
-                        profile("locked", peak_cap=2, target=2.1), profile("torque", peak_cap=22)):
+                        profile("locked", peak_cap=2, target=2.1), profile("torque", peak_cap=MAX_IQ + 0.01)):
             with self.assertRaises(ValueError):
                 invalid.validate()
 

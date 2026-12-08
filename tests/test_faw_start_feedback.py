@@ -31,15 +31,15 @@ class FawStartFeedbackTests(unittest.TestCase):
                 with self.subTest(language=language, mode=mode):
                     self.panel.mode = mode
                     self.panel.refresh_language()
-                    self.assertIn("15 A", self.panel.labels["cap"].cget("text"))
-                    self.panel.fields["cap"].set("20")
+                    self.assertIn("22 A", self.panel.labels["cap"].cget("text"))
+                    self.panel.fields["cap"].set("22.01")
                     self.panel.start()
                     message = self.panel.status.get()
                     self.assertIn(prefix, message)
-                    self.assertIn(f"15 A {unit}", message)
+                    self.assertIn(f"22 A {unit}", message)
                     self.assertTrue(self.panel.entries["cap"].selection_present())
                     self.assertIn(message, self.log.call_args.args[1])
-                    self.assertIn("20", self.log.call_args.args[1])
+                    self.assertIn("22.01", self.log.call_args.args[1])
                     self.assertIsNone(self.panel.session)
                     self.io.send.assert_not_called()
                     self.io.enable.assert_not_called()
@@ -78,7 +78,7 @@ class FawStartFeedbackTests(unittest.TestCase):
     def test_valid_cap_starts_read_only_probe_and_shows_firmware_mismatch(self):
         for mode, cap in (("speed", MAX_IQ), ("locked", MAX_LOCKED_IQ)):
             self.panel.mode = mode
-            self.panel.fields["cap"].set("15")
+            self.panel.fields["cap"].set("22")
             self.panel.start()
             self.assertAlmostEqual(self.panel.session.profile.peak_cap, cap)
             self.io.enable.assert_not_called()
@@ -89,8 +89,8 @@ class FawStartFeedbackTests(unittest.TestCase):
                                 struct.pack("<H2xI", 0x7040, 0))
             self.panel.receive(response)
             message = self.panel.status.get()
-            self.assertIn("Joint1kW_FAW_Dyno_20kHz_1mR", message)
-            self.assertIn("烧录" if mode == "speed" else "Flash", message)
+            self.assertIn("RS04", message)
+            self.assertIn("安装" if mode == "speed" else "install", message)
             self.assertIn(message, self.log.call_args.args[1])
             self.assertIsNone(self.panel.session)
             self.io.enable.assert_not_called()

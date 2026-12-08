@@ -44,6 +44,7 @@ from easymotor.i18n import (
     tr,
 )
 from easymotor.models.telemetry import TelemetryModel
+from easymotor.features.firmware_update import FirmwareUpdatePanel
 from easymotor.protocols.can_motor import (
     split_id,
     CanFrame,
@@ -52,6 +53,7 @@ from easymotor.protocols.can_motor import (
     MODE_MOTOR,
     MODE_RESET,
     build_parameter_read,
+    build_parameter_write,
     format_frame,
     parse_device_id_response,
     parse_fault_report,
@@ -593,10 +595,14 @@ class EasyMotorApp(tk.Tk):
         self.app_mode = "demo"
 
         self._build_ui()
+        if self.tk.call("tk", "windowingsystem") == "x11":
+            self.attributes("-zoomed", True)
+        else:
+            self.state("zoomed")
         self.refresh_ports()
         self.after(20, self._process_rx_queue)
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
-        self.after(1000, self._temperature_poll_tick)
+        self.after(250 if not self._firmware_needs_feedback() else 1000, self._temperature_poll_tick)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
@@ -686,6 +692,38 @@ class EasyMotorApp(tk.Tk):
         )
         overview_interfaces.columnconfigure(2, weight=1)
 
+        profile = ttk.LabelFrame(self.engineer_overview_tab, text="设备运行配置 / Drive profile", padding=10)
+        profile.pack(fill=tk.X, padx=8, pady=4)
+        self.board_app_version = tk.StringVar(value="App firmware: —")
+        ttk.Label(profile, textvariable=self.board_app_version).pack(anchor="w")
+        fields = ttk.Frame(profile)
+        fields.pack(anchor="w")
+        def field(column, label, choices, editable=False):
+            ttk.Label(fields, text=label).grid(row=0, column=column, sticky="w", padx=3)
+            box = ttk.Combobox(fields, values=choices, width=14, state="normal" if editable else "readonly")
+            box.grid(row=1, column=column, sticky="w", padx=3)
+            return box
+        self.profile_motor = field(0, "电机模板", ("FAW   Ke 9.9 V/krpm", "RS04"))
+        self.profile_kt = field(1, "输出轴 Kt (Nm/Arms)", ("0.17", "2.10"), True)
+        self.profile_pwm = field(2, "PWM (kHz)", (20, 40, 60, 80))
+        self.profile_shunt = field(3, "相采样电阻 (mΩ)", ("0.5", "1", "2", "4"), True)
+        self.profile_motor.bind("<<ComboboxSelected>>", self._select_motor_template)
+        self.profile_shunt.set("1")
+        self.profile_queue = []
+        self.profile_timer = None
+        self.profile_values = {}
+        self.profile_request = None
+        self.profile_status = LocalizedStringVar(self, self.language_var.get, "请先读取设备配置")
+        self.profile_field = LocalizedStringVar(self, self.language_var.get, "")
+        self.profile_policy = ttk.Combobox(profile, state="readonly", values=("弱磁禁止使能", "弱磁告警"))
+        self.profile_policy.pack(side=tk.TOP, anchor="w")
+        ttk.Label(profile, textvariable=self.profile_status).pack(anchor="w")
+        ttk.Label(profile, textvariable=self.profile_field).pack(anchor="w")
+        for title, action in (("读取设备", self._read_drive_profile),
+                              ("恢复机型默认值到草稿", self._default_drive_profile),
+                              ("保存并回读", self._save_drive_profile)):
+            ttk.Button(profile, text=title, command=action).pack(side=tk.LEFT, padx=3)
+
         overview_motor = ttk.LabelFrame(
             self.engineer_overview_tab, text="电机与安全状态", padding=12
         )
@@ -718,6 +756,9 @@ class EasyMotorApp(tk.Tk):
             can_connection, textvariable=self.port_var, width=18, state="readonly"
         )
         self.advanced_can_port_combo.grid(row=0, column=1, padx=(0, 6))
+        self.listen_only_var = tk.BooleanVar(value=False)
+        self.listen_only_check = ttk.Checkbutton(can_connection, text="仅监听", variable=self.listen_only_var)
+        self.listen_only_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
         self.advanced_can_refresh_button = ttk.Button(
             can_connection, text="刷新", command=self.refresh_ports
         )
@@ -947,6 +988,13 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor, self._update_control_state, operation_log=self._operation_log,
         )
         self.can_tools.add(self.faw_dyno)
+        self.firmware_panel = FirmwareUpdatePanel(
+            self.can_tools, language=self.language_var.get, target=self._firmware_target,
+            idle=self._firmware_operation_idle, changed=self._update_control_state,
+            refresh_motor=self._refresh_motor_after_firmware,
+            adopt_factory_node=self._adopt_factory_node,
+        )
+        self.can_tools.add(self.firmware_panel)
 
         self.mit_bench_panel = MitBenchPanel(
             self.can_standard,
@@ -1050,6 +1098,9 @@ class EasyMotorApp(tk.Tk):
             self.can_tools.tab(self.can_standard, text=FAW_DYNO_TEXT["tab_standard"][int(english)])
             self.can_tools.tab(self.faw_dyno, text=FAW_DYNO_TEXT["tab_dyno"][int(english)])
             self.faw_dyno.refresh_language()
+            self.can_tools.tab(self.firmware_panel, text=self.firmware_panel.text("tab"))
+            self.firmware_panel.refresh_language()
+            self.firmware_panel.refresh_state()
         if hasattr(self, "_engineer_tab_titles"):
             english = self.language_var.get() == "en"
             for tab, chinese, translated in self._engineer_tab_titles:
@@ -1146,7 +1197,8 @@ class EasyMotorApp(tk.Tk):
         self.engineer_view.pack_forget()
         self.demo_view.pack(fill=tk.BOTH, expand=True)
         self.app_mode = "demo"
-        self.geometry("900x680")
+        if self.state() == "normal":
+            self.geometry("900x680")
         self.minsize(820, 620)
         self._render_demo_view()
 
@@ -1166,7 +1218,8 @@ class EasyMotorApp(tk.Tk):
             self.can_tools.select(self.faw_dyno)
         else:
             self.engineer_notebook.select(self.engineer_overview_tab)
-        self.geometry("1120x760")
+        if self.state() == "normal":
+            self.geometry("1120x760")
         self.minsize(920, 650)
 
     def _dyno_active(self) -> bool:
@@ -1188,7 +1241,52 @@ class EasyMotorApp(tk.Tk):
             or self.demo_service.phase != DemoPhase.IDLE
         )
 
+    def _firmware_active(self) -> bool:
+        panel = self.__dict__.get("firmware_panel")
+        return panel is not None and panel.busy
+
+    def _firmware_target(self):
+        if (self.connected and self.active_interface == "can"
+                and self.can_transport is not None and isinstance(self.can_uid, int)):
+            return self.can_transport, self.can_transport.node_id, self.can_uid.to_bytes(8, "little")
+        return None
+
+    def _firmware_operation_idle(self):
+        return (not self._motor_activity_active() and self.mci_state in (None, 0)
+                and not self.can_parameter_panel.busy and not self.can_detection_active
+                and self.can_node_change_pending is None)
+
+    def _firmware_needs_feedback(self):
+        waiting = self.__dict__.get("_firmware_waiting_target")
+        return waiting is not None and waiting == self._firmware_target()
+
+    def _refresh_motor_after_firmware(self, target):
+        if self._firmware_target() != target:
+            return
+        self._firmware_waiting_target = target
+        self.mci_state = self._last_can_feedback = None
+        self.can_last_feedback_time = 0.0
+        self.rotor_alignment_valid = None
+        self.mit_bench_panel.set_alignment_valid(None)
+        self.state_var.set("MCI: 未知")
+        try:
+            target[0].query_status()
+        except (OSError, RuntimeError) as exc:
+            self._append_log("error", f"CAN status query after firmware operation: {exc}\n", "can")
+
+    def _adopt_factory_node(self, target):
+        # The full-erase service has verified the same UID and running App on node 127.
+        if self._firmware_target() != target:
+            raise RuntimeError("The selected firmware target changed.")
+        target[0].node_id = 0x7F
+        self.can_parameter_panel.node_id = 0x7F
+        self.can_device_var.set("CAN ID: 127 (0x7F)")
+        self.can_active_report_enabled = False
+        self._render_can_connection_text()
+
     def start_demo_run(self, direction: int, speed_rpm: int, continuous: bool) -> None:
+        if self._firmware_active():
+            return
         other_active = bool(
             self._dyno_active()
             or self.start_waiting
@@ -1240,6 +1338,8 @@ class EasyMotorApp(tk.Tk):
 
     def start_interactive_demo(self, mode_name: str) -> None:
         """Start one of the host-side 100 Hz MIT interaction models."""
+        if self._firmware_active():
+            return
         try:
             mode = InteractiveDemoMode(mode_name)
         except ValueError:
@@ -1352,10 +1452,12 @@ class EasyMotorApp(tk.Tk):
         self._render_temperature_text()
         if not self.connected:
             text = tr(language, "connect_first")
+        elif self._firmware_active():
+            text = self.firmware_panel.text("working")
         elif self.stop_pending:
             text = tr(language, "stopping")
         elif self._dyno_active():
-            text = "FAW test in progress" if language == "en" else "FAW 测试进行中"
+            text = FAW_DYNO_TEXT["dyno_busy"][int(language == "en")]
         elif self.start_waiting or self.demo_service.phase == DemoPhase.PREPARING:
             text = tr(language, "preparing")
         elif self.interactive_demo is not None:
@@ -1384,7 +1486,7 @@ class EasyMotorApp(tk.Tk):
             text = tr(language, "reading")
         else:
             text = tr(language, "unavailable")
-        activity = self._motor_activity_active() or self.can_parameter_panel.busy
+        activity = self._motor_activity_active() or self.can_parameter_panel.busy or self._firmware_active()
         run_enabled = bool(
             self.connected
             and self.mci_state in (0, 6)
@@ -1395,7 +1497,7 @@ class EasyMotorApp(tk.Tk):
             connected=self.connected,
             status_text=text,
             run_enabled=run_enabled,
-            stop_enabled=self.connected,
+            stop_enabled=self.connected and not self._firmware_active(),
             settings_enabled=not activity,
             detect_enabled=bool(
                 self.connected and not activity and not self.can_detection_active
@@ -1409,6 +1511,7 @@ class EasyMotorApp(tk.Tk):
             can_port_state = (
                 "readonly" if not self.connected and not activity else tk.DISABLED
             )
+            self.listen_only_check.configure(state=tk.DISABLED if self.connected or activity else tk.NORMAL)
             self.advanced_can_port_combo.configure(state=can_port_state)
             self.advanced_can_refresh_button.configure(
                 state=tk.NORMAL if not self.connected and not activity else tk.DISABLED
@@ -1437,16 +1540,22 @@ class EasyMotorApp(tk.Tk):
             self.engineer_can_status_var.set(text)
         if hasattr(self, "can_parameter_panel"):
             self.can_parameter_panel.refresh_state()
+        if "firmware_panel" in vars(self):
+            self.firmware_panel.refresh_state()
         if "dyno_stop_button" in vars(self):
             dyno_active = self._dyno_active()
             if dyno_active:
-                self.dyno_stop_button.configure(text="Stop FAW test" if language == "en" else "停止 FAW 测试")
+                self.dyno_stop_button.configure(text=FAW_DYNO_TEXT["dyno_stop"][int(language == "en")])
                 if not self.dyno_stop_button.winfo_manager():
                     self.dyno_stop_button.pack(side=tk.LEFT, after=self.update_button, padx=8)
             elif self.dyno_stop_button.winfo_manager():
                 self.dyno_stop_button.pack_forget()
             for action, button in self.mit_bench_panel.buttons.items():
-                if action != "disable":
+                if self._firmware_active() or (action != "disable" and self._firmware_needs_feedback()):
+                    button.state(["disabled"])
+                elif action == "disable":
+                    button.state(["!disabled"])
+                else:
                     button.state(["disabled"] if dyno_active or self.stop_pending else ["!disabled"])
 
     def on_language_changed(self) -> None:
@@ -1709,10 +1818,11 @@ class EasyMotorApp(tk.Tk):
         # Discovery must not trust a node selected during an earlier session.
         # The official factory ID is probed first; the detector can scan all
         # legal IDs without changing the active motion target.
-        transport = UsbCanMotorTransport(self.rx_queue, node_id=0x7F)
+        transport = UsbCanMotorTransport(self.rx_queue, node_id=0x7F, listen_only=self.listen_only_var.get())
         try:
             transport.connect(port)
-            transport.enumerate()
+            if not transport.listen_only:
+                transport.enumerate()
         except (serial.SerialException, OSError, RuntimeError) as exc:
             transport.close()
             messagebox.showerror(tr(self.language_var.get(), "connection_failed"), str(exc))
@@ -1738,6 +1848,13 @@ class EasyMotorApp(tk.Tk):
         self.can_detection_generation += 1
         self.can_node_change_pending = None
         self.can_node_change_generation += 1
+        if transport.listen_only:
+            self.can_device_var.set("CAN RX only")
+            self.can_feedback_var.set("CAN RX only")
+            self._render_can_connection_text()
+            self._append_log("event", f"CAN RX only: {port}\n", "can")
+            self._update_control_state()
+            return
         self.can_device_var.set("CAN ID: detecting...")
         self._render_can_connection_text()
         self._append_log("event", f"EasyMotor CAN connected {port} @ {USB_CAN_BAUD}\n")
@@ -1790,7 +1907,11 @@ class EasyMotorApp(tk.Tk):
         )
 
     def detect_can_device(self) -> None:
+        if getattr(self.can_transport, "listen_only", False) is True:
+            return
         """Scan all valid node IDs using read-only Type 0 probes."""
+        if self._firmware_active():
+            return
         if (
             not self.connected
             or self.active_interface != "can"
@@ -1854,6 +1975,10 @@ class EasyMotorApp(tk.Tk):
         )
 
     def _disconnect_can(self) -> None:
+        self._firmware_waiting_target = None
+        firmware_active = self._firmware_active()
+        if "firmware_panel" in vars(self):
+            self.firmware_panel.on_disconnect()
         if self.can_transport is not None and self.__dict__.get("encoder_debug_active", False):
             self._stop_encoder_debug()
         activity_before_disconnect = self._motor_activity_active()
@@ -1861,6 +1986,18 @@ class EasyMotorApp(tk.Tk):
             self.faw_dyno.cancel("CAN disconnected")
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
+        if hasattr(self, "profile_values"):
+            self.board_app_version.set("App firmware: —")
+            self.profile_motor.set("")
+            self.profile_kt.set("")
+            self.profile_pwm.set("")
+            self.profile_shunt.set("1")
+            self._cancel_profile_reads()
+            self.profile_values.clear()
+            self.profile_request = None
+            self.profile_status.set("请先读取设备配置")
+            self.profile_field.set("")
+            self.profile_policy.set("")
         if hasattr(self, "can_parameter_panel"):
             self.can_parameter_panel.on_disconnect()
         if hasattr(self, "mit_bench_panel"):
@@ -1872,9 +2009,10 @@ class EasyMotorApp(tk.Tk):
         self.can_transport = None
         if can_transport is not None:
             try:
-                for _attempt in range(3 if activity_before_disconnect else 1):
-                    can_transport.stop()
-                can_transport.set_active_report(False)
+                if not firmware_active and getattr(can_transport, "listen_only", False) is not True:
+                    for _attempt in range(3 if activity_before_disconnect else 1):
+                        can_transport.stop()
+                    can_transport.set_active_report(False)
             except (serial.SerialException, OSError, RuntimeError):
                 pass
             can_transport.close()
@@ -2154,6 +2292,11 @@ class EasyMotorApp(tk.Tk):
         self.after(next_interval, self._process_rx_queue)
 
     def _handle_can_frame(self, frame: CanFrame) -> None:
+        if getattr(vars(self).get("can_transport"), "listen_only", False) is True:
+            self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
+            return
+        if self._firmware_active():
+            return
         if self._dyno_active():
             session = self.faw_dyno.session
             kind, source, target = split_id(frame.arbitration_id)
@@ -2164,6 +2307,31 @@ class EasyMotorApp(tk.Tk):
                 return
             if self.faw_dyno.receive(frame):
                 return
+        # Accept identity and profile replies only from the enumerated motor.
+        transport = self.can_transport if (frame.arbitration_id >> 24) in (17, 31) else None
+        kind, source, destination = split_id(frame.arbitration_id)
+        if transport is not None and kind == 31 and len(frame.data) == 8:
+            from easymotor.services.firmware_update import APP, HELLO, HOST_ID, format_version
+            if (destination == HOST_ID and source == (HELLO << 8 | transport.node_id)
+                    and frame.data[:2] == bytes((APP, 1))):
+                self.board_app_version.set(f"App firmware: {format_version(int.from_bytes(frame.data[4:], 'little'))}")
+                return
+        if (kind == 17 and len(frame.data) == 8 and
+                0x7050 <= int.from_bytes(frame.data[:2], "little") <= 0x7054 and
+                (transport is None or (source & 255) != transport.node_id)):
+            return
+        if (kind == 17 and transport is not None and destination == transport.host_id
+                and (source & 255) == transport.node_id and source >> 8 and len(frame.data) == 8):
+            index = int.from_bytes(frame.data[:2], "little")
+            if index in (0x3005, 0x3006):
+                if index == 0x3005:
+                    self.board_temperature_c = None
+                else:
+                    self.motor_temperature_c = None
+                self._render_temperature_text()
+            if self.profile_queue and self.profile_queue[0] == index:
+                self.profile_field.set(f"Device rejected read: 0x{index:04X}")
+                self._finish_profile_read(index)
         if self.can_parameter_panel.handle_frame(frame):
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             self.can_parameter_panel.refresh_state()
@@ -2222,6 +2390,12 @@ class EasyMotorApp(tk.Tk):
                         # continuous 100 Hz uplink that can starve downlink
                         # commands in some serial USB-CAN adapters.
                         transport.set_active_report(False)
+                        self.board_app_version.set("App firmware: —")
+                        transport.send(build_parameter_read(0x7054, node_id, transport.host_id))
+                        # Older CAN-boot applications expose their image version via HELLO.
+                        from easymotor.services.firmware_update import HELLO, HOST_ID
+                        if transport.host_id == HOST_ID:
+                            transport.send(CanFrame((30 << 24) | (HELLO << 16) | (HOST_ID << 8) | node_id, bytes(8)))
                         self.can_active_report_enabled = False
                     except (serial.SerialException, OSError, RuntimeError) as exc:
                         self._append_log("error", f"USB-CAN report setup failed: {exc}\n", "can")
@@ -2252,6 +2426,10 @@ class EasyMotorApp(tk.Tk):
             return
         feedback = parse_feedback(frame)
         if feedback is not None:
+            if self._firmware_needs_feedback():
+                if feedback.node_id != self.can_transport.node_id:
+                    return
+                self._firmware_waiting_target = None
             # Type 2 has no sensor-valid bit. Firmware uses zero until the
             # first valid TEMP2 sample; keep the UI at "unknown" in that case.
             if feedback.temperature_c > 0.0 or self.motor_temperature_c is not None:
@@ -2704,7 +2882,8 @@ class EasyMotorApp(tk.Tk):
         active = self.encoder_debug_active
         faulted = self.encoder_debug_faulted
         available = (connected and self.encoder_debug_supported is True
-                     and self.encoder_debug_sync_mode is None and not self._dyno_active())
+                     and self.encoder_debug_sync_mode is None and not self._dyno_active()
+                     and not self._firmware_active())
         stop_enabled = available or (connected and self.encoder_debug_sync_mode == "stop")
         quick_stop = self.__dict__.get("encoder_debug_quick_stop_button")
         if quick_stop is not None:
@@ -2770,6 +2949,8 @@ class EasyMotorApp(tk.Tk):
             self.after(100, lambda: self._encoder_debug_keepalive_tick(generation))
 
     def _start_encoder_debug(self) -> None:
+        if self._firmware_active():
+            return
         if self.serial_port is None:
             messagebox.showwarning("Encoder debug", "Connect RS485 Debug first.", parent=self)
             return
@@ -2991,6 +3172,8 @@ class EasyMotorApp(tk.Tk):
     def send_command(self, command: str, quiet: bool = False,
                      strict_quiet: bool = False) -> bool:
         normalized = command.strip().lower()
+        if self._firmware_active() and normalized.startswith("encdbg start "):
+            return False
         status_query = re.fullmatch(r"encdbg status ([1-9][0-9]{0,9})", normalized)
         diagnostic_command = (
             normalized == "status"
@@ -3717,13 +3900,15 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
-        if self._dyno_active():
+        if self._dyno_active() or self._firmware_active() or self._firmware_needs_feedback():
+            self._operation_log("error", "Enable blocked: dynamometer or firmware session active.")
             return False
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             self._append_log("error", "Stop encoder diagnostics before CAN motion.\n")
             return False
         if self.can_transport is None:
+            self._operation_log("error", "Enable blocked: CAN transport disconnected.")
             return False
         try:
             # Type 3 initially reports CALI. Temporarily enable Type 24 so
@@ -4133,6 +4318,8 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def stop_motor(self) -> None:
+        if self._firmware_active():
+            return
         if self._dyno_active():
             if self.faw_dyno.session.configured:
                 self.demo_speed_mode_selected = True
@@ -4347,6 +4534,8 @@ class EasyMotorApp(tk.Tk):
             and self.active_interface == "can"
             and self.can_transport is not None
             and self.can_uid is not None
+            and not self._firmware_active()
+            and not self._firmware_needs_feedback()
         )
 
     def _parameter_operation_idle(self) -> bool:
@@ -4389,7 +4578,173 @@ class EasyMotorApp(tk.Tk):
         )
         self._operation_log("event", "Rotor alignment save requested.\n")
 
+    def _cancel_profile_reads(self):
+        if self.profile_timer is not None:
+            self.after_cancel(self.profile_timer)
+            self.profile_timer = None
+        self.profile_queue.clear()
+
+    def _send_profile_read(self, attempt=1):
+        self.profile_timer = None
+        if not self.profile_queue:
+            return
+        index = self.profile_queue[0]
+        if (not self._parameter_connection_ready() or self.start_waiting or self.stop_pending
+                or self._dyno_active() or self._firmware_active()):
+            self._cancel_profile_reads()
+            self.profile_status.set("Profile read interrupted")
+            return
+        if attempt > 3:
+            self._append_log("error", f"CAN read timeout: 0x{index:04X}\n", "can")
+            self.profile_field.set(f"CAN read timeout: 0x{index:04X}")
+            self._finish_profile_read(index)
+            return
+        t = self.can_transport
+        try:
+            t.send(build_parameter_read(index, t.node_id, t.host_id))
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._cancel_profile_reads()
+            self.profile_status.set(str(exc))
+            return
+        self.profile_timer = self.after(300, lambda: self._send_profile_read(attempt + 1))
+
+    def _finish_profile_read(self, index):
+        if self.profile_queue and self.profile_queue[0] == index:
+            if self.profile_timer is not None:
+                self.after_cancel(self.profile_timer)
+            self.profile_queue.pop(0)
+            self.profile_timer = self.after(5, self._send_profile_read)
+
+    def _read_drive_profile(self) -> None:
+        if self.profile_queue:
+            return
+        self.profile_values.clear()
+        self.profile_request = None
+        self.profile_field.set("")
+        self.profile_policy.set("")
+        self.profile_status.set("等待读回；无响应请核对连接和固件版本")
+        if not self._parameter_connection_ready():
+            self.profile_status.set("请连接并枚举 CAN 设备")
+            return
+        self.profile_queue = [0x7054, 0x7050, 0x7051, 0x7052, 0x7053]
+        self._send_profile_read()
+
+    def _default_drive_profile(self) -> None:
+        if 0x7052 in self.profile_values:
+            self._show_profile_draft(self.profile_values[0x7052])
+
+    def _select_motor_template(self, event=None):
+        rs04 = self.profile_motor.current() == 1
+        self.profile_pwm.set("40" if rs04 else "20")
+        self.profile_shunt.set("1")
+        self.profile_kt.set("2.10" if rs04 else "0.17")
+        self.profile_status.set("模板已载入草稿")
+
+    def _show_profile_draft(self, word: int) -> None:
+        self.profile_policy.current(word & 1)
+        if word >> 28 == 3:
+            self.profile_motor.current((word >> 27) & 1)
+            self.profile_pwm.set(str(20 * (1 + ((word >> 25) & 3))))
+            self.profile_shunt.set(f"{((word >> 13) & 4095) / 1000:g}")
+            kt = (word >> 1) & 4095
+            self.profile_kt.set(f"{kt / 100:.2f}" if kt else "")
+            return
+        self.profile_motor.set({1: "FAW", 2: "RS04"}.get(word >> 16 & 255, ""))
+        self.profile_kt.set("")
+        self.profile_pwm.set(str(word >> 8 & 255))
+        shunt = ((word >> 1) & 127) / (2 if word >> 24 == 2 else 1)
+        self.profile_shunt.set(f"{shunt:g}")
+
+    def _save_drive_profile(self) -> None:
+        base = self.profile_values.get(0x7052)
+        choice = self.profile_policy.current()
+        if not self._parameter_connection_ready() or base is None or choice < 0 or (base >> 28 != 3 and base >> 24 not in (1, 2)):
+            self.profile_status.set("请先读取支持此配置版本的设备，并选择弱磁策略")
+            return
+        if self._motor_activity_active() or self.stop_pending or self._firmware_active():
+            self.profile_status.set("请先停机")
+            return
+        if base >> 28 == 3:
+            from decimal import Decimal, InvalidOperation
+            family = (base >> 27) & 1
+            if self.profile_motor.current() != family:
+                self.profile_status.set("模板与当前固件机型不匹配，请选择对应机型")
+                return
+            try:
+                shunt = Decimal(self.profile_shunt.get()) * 1000
+                kt = Decimal(self.profile_kt.get().strip() or "0") * 100
+                if not (500 <= shunt <= 4000 and (1 if family else 0) <= kt <= 4095
+                        and shunt == int(shunt) and kt == int(kt) and self.profile_pwm.current() >= 0):
+                    raise ValueError()
+            except (ValueError, InvalidOperation, OverflowError):
+                self.profile_status.set("采样电阻 0.500–4.000 mΩ；Kt 最大 40.95 Nm/Arms，最多两位小数，RS04 必须大于零")
+                return
+            word = ((base & 0xf8000000) | (self.profile_pwm.current() << 25)
+                    | (int(shunt) << 13) | (int(kt) << 1) | choice)
+        elif base >> 24 == 2:
+            if self.profile_pwm.current() < 0 or self.profile_shunt.current() < 0:
+                self.profile_status.set("Select PWM and phase shunt")
+                return
+            half_mohm = (1, 2, 4, 8)[self.profile_shunt.current()]
+            word = (base & 0xffff0000) | (int(self.profile_pwm.get()) << 8) | (half_mohm << 1) | choice
+        else:
+            word = (base & ~1) | choice
+        t = self.can_transport
+        self.profile_request = word
+        try:
+            t.send(build_parameter_write(0x7051, word, t.node_id, t.host_id))
+            t.send(build_parameter_read(0x7051, t.node_id, t.host_id))
+            self.profile_status.set("等待 Flash 回读")
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.profile_status.set(str(exc))
+
     def _on_parameter_value(self, index: int, value: int | float) -> None:
+        self._finish_profile_read(index)
+        if index == 0x7054:
+            from easymotor.services.firmware_update import format_version
+            self.board_app_version.set(f"App firmware: {format_version(int(value))}")
+            return
+        if 0x7050 <= index <= 0x7053:
+            word = int(value)
+            self.profile_values[index] = word
+            if index == 0x7053:
+                d = word >> 16
+                self.profile_field.set(f"最近一次诊断   MAGL={(d >> 11) & 1}   AGC={d & 255}   MAG={word & 65535}")
+            if not all(i in self.profile_values for i in (0x7050, 0x7051, 0x7052)):
+                return
+            active, saved, default = (self.profile_values[i] for i in (0x7050, 0x7051, 0x7052))
+            if default >> 28 != 3 and default >> 24 not in (1, 2):
+                self.profile_status.set("此固件配置版本需要更新上位机")
+                return
+            if self.profile_policy.current() < 0:
+                self._show_profile_draft(saved if (saved >> 27 == default >> 27 if default >> 28 == 3 else saved >> 16 == default >> 16) else default)
+            state = "readonly" if default >> 24 == 2 else "disabled"
+            self.profile_motor.configure(state="readonly" if default >> 28 == 3 else "disabled")
+            self.profile_kt.configure(state="normal" if default >> 28 == 3 else "disabled")
+            self.profile_pwm.configure(state="readonly" if default >> 28 == 3 else state)
+            self.profile_shunt.configure(state="normal" if default >> 28 == 3 else state)
+            family = {1: "FAW", 2: "RS04"}.get(default >> 16 & 255, "未知机型")
+            if default >> 28 == 3:
+                family = ("FAW", "RS04")[(default >> 27) & 1]
+            policies = ("禁止", "告警")
+            def label(word):
+                if default >> 28 == 3 and word >> 27 == default >> 27:
+                    kt = (word >> 1) & 4095
+                    return (f"{20 * (1 + ((word >> 25) & 3))} kHz / {((word >> 13) & 4095)/1000:g} mΩ / "
+                            f"Kt {kt/100:g} Nm/Arms / {policies[word & 1]}")
+                if word >> 16 != default >> 16:
+                    return "参数不兼容"
+                shunt = ((word >> 1) & 127) / (2 if word >> 24 == 2 else 1)
+                return f"{word >> 8 & 255} kHz / {shunt:g} mΩ / {policies[word & 1]}"
+            status = f"{family}   Active: {label(active)}   Flash: {label(saved)}"
+            if active != saved:
+                status += "   重启后生效"
+            if self.profile_request is not None and index == 0x7051:
+                if saved != self.profile_request:
+                    status += "   保存未通过，请核对停机状态和参数"
+                self.profile_request = None
+            self.profile_status.set(status)
+            return
         if index == 0x3005:
             self.board_temperature_c = float(value) / 10.0
         elif index == 0x3006:
@@ -4443,24 +4798,32 @@ class EasyMotorApp(tk.Tk):
     def _temperature_poll_tick(self) -> None:
         try:
             transport = self.can_transport
+            if self._firmware_needs_feedback() and not self._firmware_active():
+                transport.query_status()
+                return
             if (
                 self.connected
                 and self.active_interface == "can"
                 and transport is not None
                 and self.can_uid is not None
+                and not self._firmware_active()
                 and not self.can_parameter_panel.long_run.running
                 and not self._dyno_active()
                 and not self.start_waiting
                 and not self.stop_pending
             ):
-                indices = (0x3005, 0x3006, 0x7032, 0x7033, 0x7029, 0x701A)
+                if self.profile_queue:
+                    return
+                indices = (0x3005, 0x3006, 0x7032, 0x7033, 0x7029)
+                if self.mci_state == 6:
+                    indices += (0x701A,)
                 index = indices[self._temperature_poll_index % len(indices)]
                 self._temperature_poll_index += 1
                 transport.send(build_parameter_read(index, transport.node_id, transport.host_id))
         except (OSError, RuntimeError, ValueError, serial.SerialException) as exc:
             self._append_log("error", f"CAN temperature read failed: {exc}\n", "can")
         finally:
-            self.after(1000, self._temperature_poll_tick)
+            self.after(250 if not self._firmware_needs_feedback() else 1000, self._temperature_poll_tick)
 
     def open_update_dialog(self) -> None:
         if self.update_dialog is not None:

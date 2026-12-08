@@ -122,6 +122,11 @@ PARAMETERS: Final = (
     Parameter(0x7030, "torque_pos_nm_per_iq_lsb", "float", True, 0.001, 0.1),
     Parameter(0x7031, "torque_neg_nm_per_iq_lsb", "float", True, 0.001, 0.1),
     Parameter(0x7032, "torque_calibrated", "uint8", True, allowed_values=(0, 1)),
+    Parameter(0x7050, "profile_active", "uint32"),
+    Parameter(0x7051, "profile_saved", "uint32", True, 0, 0xffffffff),
+    Parameter(0x7052, "profile_default", "uint32"),
+    Parameter(0x7054, "app_firmware_version", "uint32"),
+    Parameter(0x7053, "rotor_last_diaagc_mag", "uint32"),
     Parameter(0x7033, "rotor_alignment_valid", "uint8", True, allowed_values=(0,)),
 )
 PARAMETER_BY_INDEX: Final = {parameter.index: parameter for parameter in PARAMETERS}
