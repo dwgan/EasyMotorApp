@@ -746,61 +746,64 @@ class EasyMotorApp(tk.Tk):
         ).pack(anchor="w", pady=(10, 0))
 
         can_connection = ttk.LabelFrame(
-            self.engineer_can_tab, text="CAN 运动连接", padding=10
+            self.engineer_can_tab, text="CAN 运动连接", padding=(8, 3)
         )
-        can_connection.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Label(can_connection, text="USB-CAN 串口").grid(
+        can_connection.pack(fill=tk.X, padx=8, pady=3)
+        can_toolbar = ttk.Frame(can_connection)
+        can_toolbar.grid(row=0, column=0, sticky="w")
+        can_options = ttk.Frame(can_connection)
+        can_options.grid(row=0, column=1, sticky="e")
+        can_connection.columnconfigure(0, weight=1)
+        ttk.Label(can_toolbar, text="USB-CAN 串口").grid(
             row=0, column=0, padx=(0, 6)
         )
         self.advanced_can_port_combo = ttk.Combobox(
-            can_connection, textvariable=self.port_var, width=18, state="readonly"
+            can_toolbar, textvariable=self.port_var, width=12, state="readonly"
         )
         self.advanced_can_port_combo.grid(row=0, column=1, padx=(0, 6))
         self.listen_only_var = tk.BooleanVar(value=False)
-        self.listen_only_check = ttk.Checkbutton(can_connection, text="仅监听", variable=self.listen_only_var)
-        self.listen_only_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
+        self.listen_only_check = ttk.Checkbutton(can_options, text="仅监听", variable=self.listen_only_var)
+        self.listen_only_check.grid(row=0, column=0, padx=(0, 6))
         self.advanced_can_refresh_button = ttk.Button(
-            can_connection, text="刷新", command=self.refresh_ports
+            can_toolbar, text="刷新", command=self.refresh_ports
         )
         self.advanced_can_refresh_button.grid(row=0, column=2, padx=(0, 12))
         self.advanced_can_connect_button = ttk.Button(
-            can_connection, text="连接", command=self.toggle_connection
+            can_toolbar, text="连接", command=self.toggle_connection
         )
         self.advanced_can_connect_button.grid(row=0, column=3)
         self.advanced_can_detect_button = ttk.Button(
-            can_connection, text="检测 CAN ID", command=self.detect_can_device
+            can_toolbar, text="检测 CAN ID", command=self.detect_can_device
         )
         self.advanced_can_detect_button.grid(row=0, column=4, padx=(8, 0))
-        ttk.Label(can_connection, textvariable=self.connection_var).grid(
-            row=0, column=5, padx=(12, 0), sticky="w"
-        )
-        ttk.Label(can_connection, textvariable=self.can_device_var).grid(
-            row=0, column=6, padx=(12, 0), sticky="w"
-        )
-        ttk.Label(can_connection, text="新 CAN ID").grid(
-            row=2, column=0, pady=(8, 0), sticky="w"
+        status_line = ttk.Frame(can_connection)
+        status_line.grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Label(status_line, textvariable=self.connection_var).pack(side=tk.LEFT)
+        ttk.Label(status_line, textvariable=self.can_device_var).pack(side=tk.LEFT, padx=8)
+        ttk.Label(can_options, text="新 CAN ID").grid(
+            row=0, column=1, sticky="w"
         )
         self.advanced_can_node_id_spinbox = ttk.Spinbox(
-            can_connection,
+            can_options,
             from_=1,
             to=127,
             textvariable=self.can_new_node_id_var,
-            width=7,
+            width=4,
         )
         self.advanced_can_node_id_spinbox.grid(
-            row=2, column=1, pady=(8, 0), sticky="w"
+            row=0, column=2, padx=4, sticky="w"
         )
         self.advanced_can_set_id_button = ttk.Button(
-            can_connection, text="设置 CAN ID", command=self.set_detected_can_id
+            can_options, text="设置 CAN ID", command=self.set_detected_can_id
         )
         self.advanced_can_set_id_button.grid(
-            row=2, column=2, padx=(0, 12), pady=(8, 0)
+            row=0, column=3
         )
         ttk.Label(
             can_connection,
             text="设置 ID 会在验证成功后自动写入 Flash；掉电重启后请重新检测。",
             foreground=WARNING_TEXT,
-        ).grid(row=2, column=3, columnspan=4, padx=(12, 0), pady=(8, 0), sticky="w")
+        ).grid(row=2, column=0, columnspan=2, sticky="w")
         ttk.Label(
             can_connection,
             textvariable=self.can_feedback_var,
@@ -808,7 +811,7 @@ class EasyMotorApp(tk.Tk):
             anchor="w",
             font=("Consolas", 10),
         ).grid(
-            row=3, column=0, columnspan=7, pady=(10, 0), sticky="w"
+            row=3, column=0, columnspan=2, sticky="w"
         )
         ttk.Label(
             can_connection,
@@ -817,9 +820,9 @@ class EasyMotorApp(tk.Tk):
             anchor="w",
             font=("Consolas", 10),
         ).grid(
-            row=4, column=0, columnspan=7, pady=(5, 0), sticky="w"
+            row=4, column=0, columnspan=2, sticky="w"
         )
-        can_connection.columnconfigure(7, weight=1)
+
 
         debug_connection = ttk.LabelFrame(
             self.engineer_rs485_tab, text="RS485 Debug 连接", padding=10
