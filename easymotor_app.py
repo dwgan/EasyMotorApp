@@ -471,6 +471,7 @@ class EasyMotorApp(tk.Tk):
         self.can_detection_generation = 0
         self.can_node_change_pending: tuple[int, int] | None = None
         self.can_node_change_generation = 0
+        self.can_stop_reset_seen = False
         self.can_stop_not_before = 0.0
         self.can_fault_latched = False
         self.mci_state: int | None = None
@@ -2363,6 +2364,9 @@ class EasyMotorApp(tk.Tk):
                 self._operation_log(
                     "event", f"CAN ID verified: {pending_change[0]} -> {node_id}.\n"
                 )
+            if (self.can_uid is not None and pending_change is None
+                    and self.can_transport is not None and node_id != self.can_transport.node_id):
+                return
             first_detection = self.can_uid is None
             self.can_uid = uid
             if self.can_transport is not None:
@@ -2429,6 +2433,10 @@ class EasyMotorApp(tk.Tk):
             return
         feedback = parse_feedback(frame)
         if feedback is not None:
+            if self.stop_pending:
+                if self.can_transport is None or feedback.node_id != self.can_transport.node_id:
+                    return
+                self.can_stop_reset_seen = feedback.mode == MODE_RESET and not feedback.faults
             if self._firmware_needs_feedback():
                 if feedback.node_id != self.can_transport.node_id:
                     return
@@ -2558,10 +2566,6 @@ class EasyMotorApp(tk.Tk):
             name = MCI_NAMES.get(self.mci_state, "其他")
             self.state_var.set(f"MCI: {self.mci_state} ({name})")
             self.rs485_state_var.set(f"RS485 MCI: {self.mci_state} ({name})")
-            if self.mci_state == 0 and self.stop_pending:
-                self.stop_pending = False
-                self._restore_mit_mode_after_demo()
-                self._append_log("event", "已由 MCI 状态确认电机停止。\n")
             if (
                 self.mci_state == 0
                 and previous_mci_state not in (None, 0)
@@ -2594,7 +2598,6 @@ class EasyMotorApp(tk.Tk):
             self.pulse_active = False
             self.command_refresh_var.set("CAN command refresh: idle")
         if "CMD stop accepted" in line:
-            self.stop_pending = False
             self.motion_command_active = False
             self.pulse_active = False
             self.command_refresh_var.set("CAN command refresh: idle")
@@ -4215,7 +4218,7 @@ class EasyMotorApp(tk.Tk):
         self.command_refresh_var.set("MIT Type 1 refresh: 100 Hz")
         self._append_log(
             "event",
-            "MIT hold started at 100 Hz; firmware watchdog is 250 ms.\n",
+            "MIT hold started at 100 Hz.\n",
             "can",
         )
         self._operation_log("event", f"MIT hold started: {command}\n")
@@ -4346,6 +4349,7 @@ class EasyMotorApp(tk.Tk):
             self.mit_bench_panel.on_stop_or_disconnect()
         self.stop_pending = True
         self.stop_attempts = 0
+        self.can_stop_reset_seen = False
         self.can_stop_not_before = time.monotonic() + 0.3
         self._operation_log("event", "Stop requested.\n")
         self._send_stop_attempt()
@@ -4373,7 +4377,7 @@ class EasyMotorApp(tk.Tk):
             self._operation_log("error", "Fault latched; reset required.\n")
             self._update_control_state()
             return
-        if self.mci_state == 0 and time.monotonic() >= self.can_stop_not_before:
+        if self.can_stop_reset_seen and self.mci_state == 0 and time.monotonic() >= self.can_stop_not_before:
             self.stop_pending = False
             self._restore_mit_mode_after_demo()
             self._append_log("event", "已确认 MCI 进入 IDLE。\n")
@@ -4389,7 +4393,7 @@ class EasyMotorApp(tk.Tk):
             return
         self.stop_pending = False
         self._append_log(
-            "error", "CAN Stop 未获得确认；停止命令刷新，等待 MCU 看门狗停机。\n"
+            "error", "目标电机未确认停机，请检查 CAN 连接和目标 ID。\n"
         )
         self._operation_log("error", "Stop not confirmed.\n")
         self._update_control_state()

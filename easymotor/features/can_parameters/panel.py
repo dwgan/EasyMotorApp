@@ -17,6 +17,7 @@ from easymotor.protocols.can_motor import (
     build_parameter_read,
     build_parameter_write,
     build_rejection_probe,
+    build_save,
     parse_parameter_response,
     split_id,
 )
@@ -271,7 +272,9 @@ class CanParameterPanel(ttk.Frame):
         except (ValueError, KeyError):
             self.parameter_help_var.set("请选择一个参数")
             return
-        if not parameter.writable:
+        if parameter.index == 0x7028:
+            self.parameter_help_var.set("CAN 断联失能：0 = 关闭（默认），20..100000 = 超时计数，20000 = 1 秒。写入并回读一致后自动请求保存到 Flash。")
+        elif not parameter.writable:
             self.parameter_help_var.set("当前固件按只读处理。")
         else:
             bounds = f"允许范围：{parameter.minimum}..{parameter.maximum}"
@@ -424,8 +427,10 @@ class CanParameterPanel(ttk.Frame):
         self._state_changed()
 
     def handle_frame(self, frame: CanFrame) -> bool:
-        comm_type, _data2, target = split_id(frame.arbitration_id)
+        comm_type, data2, target = split_id(frame.arbitration_id)
         if comm_type != 17 or target != self.host_id or len(frame.data) != 8:
+            return False
+        if (data2 & 0xFF) != self.node_id:
             return False
         response_index = int.from_bytes(frame.data[0:2], "little")
         try:
@@ -473,6 +478,9 @@ class CanParameterPanel(ttk.Frame):
                 if value == expected
                 else f"写后回读不一致：期望 {expected}，实际 {value}\n",
             )
+        if index == 0x7028 and expected == value and self._require_idle():
+            if self._send(build_save(self.node_id, self.host_id)):
+                self._log("event", "CAN timeout verified; Type 22 flash save requested.\n")
         rejection = self.pending_rejection.pop(index, None)
         if rejection is not None:
             self._log("event", f"拒绝测试已回读：{rejection}；参数保持不变。\n")

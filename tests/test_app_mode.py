@@ -116,6 +116,20 @@ class AppModeInterfaceTests(unittest.TestCase):
         self.assertTrue(any("reset required" in m.lower() for m in messages))
         self.assertFalse(any("Stop confirmed; IDLE" in m for m in messages))
 
+    def test_cached_idle_and_other_node_reset_do_not_end_stop_retries(self):
+        app = self._fault_receive_app(state=0)
+        app.can_transport = SimpleNamespace(node_id=126)
+        app.stop_pending = True
+        app.can_stop_reset_seen = False
+        app.stop_attempts = 1
+        app.can_stop_not_before = 0.0
+        app._operation_log = Mock()
+        app._send_stop_attempt = Mock()
+        app._handle_can_frame(CanFrame(make_id(2, 127, 253), bytes(8)))
+        app._stop_retry_tick()
+        self.assertTrue(app.stop_pending)
+        app._send_stop_attempt.assert_called_once()
+
     def test_healthy_can_modes(self):
         app = object.__new__(EasyMotorApp)
         for mode, state in ((0, 0), (1, 2), (2, 6)):
@@ -126,6 +140,7 @@ class AppModeInterfaceTests(unittest.TestCase):
         app = object.__new__(EasyMotorApp)
         app.stop_pending = True
         app.mci_state = 0
+        app.can_stop_reset_seen = True
         app.can_stop_not_before = 0.0
         app._restore_mit_mode_after_demo = lambda: None
         app._append_log = lambda *args: None
