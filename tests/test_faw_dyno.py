@@ -89,13 +89,8 @@ class DynoTests(unittest.TestCase):
                 # Drop one required reply, and every optional W RMS reply.
                 for n in range(1, 505):
                     now = 0.05 + n * .02
-                    if lost_position and now - session.start_time > .8:
-                        with self.assertRaisesRegex(RuntimeError, r"timed out \(0x7047\)"):
-                            session.tick(now)
-                        break
                     if session.tick(now):
                         self.assertGreaterEqual(now - session.start_time, 10)
-                        self.assertFalse(lost_position)
                         break
                     self.assertLessEqual(self.io.send.call_count, 1)
                     if self.io.send.called:
@@ -120,6 +115,41 @@ class DynoTests(unittest.TestCase):
                 self.assertEqual(reads[0], 0x7043)
                 self.assertGreater(len(motion_times), 4)
                 self.assertIn(0x7046, reads)
+                self.assertGreater(reads.count(0x7047), 1)
+                if lost_position:
+                    self.assertIsNone(session.position)
+
+    def test_position_timeout_and_other_required_feedback_remain_strict(self):
+        for mode, missing_indices in (
+            ("speed", (0x7043, 0x701A, 0x701B)),
+            ("speed_track", (0x701B,)),
+            ("position", (0x7047,)),
+            ("position_track", (0x7047,)),
+        ):
+            for missing in missing_indices:
+                with self.subTest(mode=mode, missing=missing):
+                    self.io.reset_mock()
+                    session = self.begin(mode)
+                    now = session.start_time + 0.81
+                    session.last_feedback = session.last_send = now
+                    session.last_param.update((index, now) for index in session.required_telemetry if index != missing)
+                    with self.assertRaisesRegex(RuntimeError, f"timed out .*0x{missing:04X}"):
+                        session.tick(now)
+
+    def test_speed_position_can_expire_be_rejected_and_recover(self):
+        session = self.begin("speed_track")
+        session.receive(self.reply(0x7047, 20), 0.1)
+        self.assertEqual(session.position, 20)
+        now = 0.91
+        session.last_feedback = session.last_send = now
+        session.last_param.update((index, now) for index in session.required_telemetry)
+        self.assertFalse(session.tick(now))
+        self.assertIsNone(session.position)
+        for reply in (self.reply(0x7047, 0, status=1), self.reply(0x7047, math.nan)):
+            self.assertTrue(session.receive(reply, now))
+            self.assertIsNone(session.position)
+        self.assertTrue(session.receive(self.reply(0x7047, 21), now))
+        self.assertEqual(session.position, 21)
 
     def test_incompatible_firmware_and_wrong_node_cannot_arm(self):
         session = DynoSession(self.io, profile(), 1)

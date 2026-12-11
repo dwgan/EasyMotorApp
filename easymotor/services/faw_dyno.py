@@ -43,7 +43,7 @@ FAW = DynoMotor("FAW", 0x46415701, 18, 3000, 3000, 22, 22, 22)
 RS04 = DynoMotor("RS04", 0x52530401, 9, 100, 30, 22, 0.70, 1)
 DYNO_MOTORS = (FAW, RS04)
 
-REQUIRED_TELEMETRY = (0x7043, 0x701A, 0x701B, 0x7047)
+CONTROL_TELEMETRY = (0x7043, 0x701A, 0x701B)
 RMS_TELEMETRY = (0x7044, 0x7045, 0x7046)
 KINDS = {0x7040: "I", 0x7043: "I", 0x7044: "f", 0x7045: "f", 0x7046: "f", 0x7047: "f", 0x7018: "f", 0x7042: "H", 0x7041: "I",
          0x7005: "B", 0x7029: "B", 0x7050: "I", 0x7032: "B", 0x7033: "B",
@@ -117,6 +117,13 @@ class DynoSession:
         self.node = transport.node_id
         self.host = transport.host_id
         self.profile = profile
+        # Speed control uses velocity feedback. Continuous position is only
+        # recorded in these modes, so its loss does not stop the session.
+        self.required_telemetry = (*CONTROL_TELEMETRY, 0x7047)
+        self.optional_telemetry = RMS_TELEMETRY
+        if profile.mode in SPEED:
+            self.required_telemetry = CONTROL_TELEMETRY
+            self.optional_telemetry = (*RMS_TELEMETRY, 0x7047)
         self.phase = "setup"
         self.configured = False
         self.start_time = None
@@ -163,13 +170,13 @@ class DynoSession:
             return None
         def age(index):
             return now - self.poll_sent.get(index, -math.inf)
-        required = max(REQUIRED_TELEMETRY, key=age)
-        optional = max(RMS_TELEMETRY, key=age)
+        required = max(self.required_telemetry, key=age)
+        optional = max(self.optional_telemetry, key=age)
         # Give each mandatory register another opportunity halfway through
-        # its 800 ms watchdog. Optional RMS can use the remaining slots.
+        # its 800 ms watchdog. Optional reads can use the remaining slots.
         # Prioritize missing feedback before the watchdog deadline. Rate-limit
         # retries so a silent register still leaves slots for healthy ones.
-        overdue = [i for i in REQUIRED_TELEMETRY
+        overdue = [i for i in self.required_telemetry
                    if now - self.last_param.get(i, self.start_time) >= 0.4 and age(i) >= 0.14]
         if overdue:
             return max(overdue, key=age)
@@ -218,7 +225,9 @@ class DynoSession:
             raise RuntimeError("Type 2 motor feedback timed out")
         if self.last_send is not None and now - self.last_send > 0.18:
             raise RuntimeError("Motion command refresh timed out")
-        stale = [index for index in REQUIRED_TELEMETRY
+        if self.profile.mode in SPEED and now - self.last_param.get(0x7047, self.start_time) > 0.8:
+            self.position = None
+        stale = [index for index in self.required_telemetry
                  if now - self.last_param.get(index, self.start_time) > 0.8]
         if stale:
             indices = ", ".join(f"0x{index:04X}" for index in stale)
@@ -304,8 +313,14 @@ class DynoSession:
                 self.phase_rms[index] = value if math.isfinite(value) and value >= 0 else None
                 self.last_param[index] = now
             return True
+        if self.phase == "run" and index == 0x7047 and self.profile.mode in SPEED:
+            value = struct.unpack_from("<f", frame.data, 4)[0]
+            self.position = value if not (data2 >> 8) and math.isfinite(value) else None
+            if self.position is not None:
+                self.last_param[index] = now
+            return True
         waiting = self.setup_read_sent and self.waiting and self.waiting[0] == index
-        if not waiting and not (self.phase == "run" and index in REQUIRED_TELEMETRY):
+        if not waiting and not (self.phase == "run" and index in self.required_telemetry):
             return False
         if (data2 >> 8) != 0:
             if waiting and index == 0x7040:
