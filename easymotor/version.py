@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 
-VERSION: Final = (1, 2, 1)
+VERSION: Final = (1, 2, 2)
 __version__: Final = ".".join(str(part) for part in VERSION)
 
 

@@ -13,7 +13,10 @@ SPEED = ("speed", "speed_track")
 TORQUE = ("torque", "torque_track")
 TRACKING = ("speed_track", "torque_track", "position_track")
 POSITION = ("position", "position_track")
-MODES = ("speed", "position", "torque", "locked", *TRACKING)
+PLANNED_POSITION = "dyno_position"
+MODES = ("speed", PLANNED_POSITION, "position", "torque", "locked", *TRACKING)
+POSITION_RUN_MODE = 0x40
+POSITION_STATE = 0x7063
 RATIO = 18
 MOTOR_RPM_PER_RAD_S = RATIO * 60 / math.tau
 MIN_IQ = 0.040135
@@ -47,7 +50,8 @@ CONTROL_TELEMETRY = (0x7043, 0x701A, 0x701B)
 RMS_TELEMETRY = (0x7044, 0x7045, 0x7046)
 KINDS = {0x7040: "I", 0x7043: "I", 0x7044: "f", 0x7045: "f", 0x7046: "f", 0x7047: "f", 0x7018: "f", 0x7042: "H", 0x7041: "I",
          0x7005: "B", 0x7029: "B", 0x7050: "I", 0x7032: "B", 0x7033: "B",
-         0x700A: "f", 0x7006: "f", 0x701A: "f", 0x701B: "f"}
+         0x700A: "f", 0x7006: "f", 0x701A: "f", 0x701B: "f",
+         0x7060: "f", 0x7061: "f", 0x7062: "f", POSITION_STATE: "B", 0x7064: "I"}
 
 
 def param_frame(index, node, host, value=None):
@@ -68,6 +72,8 @@ class TestProfile:
     kp: float
     kd: float
     motor: DynoMotor = FAW
+    position_speed_rad_s: float = math.radians(5)
+    position_acceleration_rad_s2: float = math.radians(10)
 
     def validate(self):
         if self.mode not in MODES:
@@ -88,6 +94,11 @@ class TestProfile:
             check(self.acceleration, 1, self.motor.max_acceleration, "Motor rpm/s")
             if int(self.acceleration) != self.acceleration:
                 raise ValueError("Motor rpm/s must be an integer")
+        if self.mode == PLANNED_POSITION:
+            if self.motor != FAW:
+                raise ValueError("FAW position firmware required")
+            check(self.position_speed_rad_s, math.radians(1), math.radians(40), "Output speed (1–40 °/s)")
+            check(self.position_acceleration_rad_s2, math.radians(1), math.radians(100), "Output acceleration (1–100 °/s²)")
         if self.mode in POSITION:
             check(self.kp, 0.0001, 5000, "Kp (Nm/rad)")
             check(self.kd, 0, 100, "Kd (Nm s/rad)")
@@ -103,6 +114,8 @@ class TestProfile:
             return param_frame(0x700A, node, host, target * math.tau / (self.motor.ratio * 60))
         if self.mode == "locked":
             return param_frame(0x7006, node, host, target)
+        if self.mode == PLANNED_POSITION:
+            return param_frame(0x7062, node, host, target)
         command = (MitCommand(torque_nm=target) if self.mode in TORQUE else
                    MitCommand(position_rad=target, kp=self.kp, kd=self.kd))
         return build_mit_control(command, node)
@@ -121,6 +134,9 @@ class DynoSession:
         # recorded in these modes, so its loss does not stop the session.
         self.required_telemetry = (*CONTROL_TELEMETRY, 0x7047)
         self.optional_telemetry = RMS_TELEMETRY
+        self.position_state = 0
+        if profile.mode == PLANNED_POSITION:
+            self.required_telemetry = (*self.required_telemetry, POSITION_STATE)
         if profile.mode in SPEED:
             self.required_telemetry = CONTROL_TELEMETRY
             self.optional_telemetry = (*RMS_TELEMETRY, 0x7047)
@@ -146,8 +162,15 @@ class DynoSession:
         self.rejected = None
         self.calibrated = False
         self.checks = deque([(0x7040, profile.motor.protocol_id, False), (0x7043, None, False)])
-        if profile.mode in POSITION:
+        if profile.mode in POSITION or profile.mode == PLANNED_POSITION:
             self.checks.append((0x7029, 1, False))
+        if profile.mode == PLANNED_POSITION:
+            self.checks.extend((
+                (0x7060, profile.position_speed_rad_s, True),
+                (0x7061, profile.position_acceleration_rad_s2, True),
+                (0x7064, round(profile.duration * 1000), True),
+                (0x7047, None, False),
+            ))
         self.checks.append((0x7032, 1 if profile.mode in TORQUE and profile.motor != RS04 else None, False))
         if profile.mode == "locked":
             self.checks.append((0x7033, 1, False))
@@ -157,6 +180,8 @@ class DynoSession:
         if profile.mode == "locked":
             self.checks.append((0x7041, round(profile.duration * 1000), True))
         mode = 2 if profile.mode in SPEED else 3 if profile.mode == "locked" else 0
+        if profile.mode == PLANNED_POSITION:
+            mode = POSITION_RUN_MODE
         self.checks.append((0x7005, mode, True))
         self.deadline = now + 1.5
 
@@ -232,7 +257,9 @@ class DynoSession:
         if stale:
             indices = ", ".join(f"0x{index:04X}" for index in stale)
             raise RuntimeError(f"Dynamometer telemetry timed out ({indices})")
-        if self.profile.mode == "position":
+        if self.profile.mode == PLANNED_POSITION:
+            complete = self.position_state == 3
+        elif self.profile.mode == "position":
             if self.target != self.profile.target or self.approach_started is None:
                 self.approach_started = now
                 self.in_band_since = self.hold_started = None
@@ -325,6 +352,8 @@ class DynoSession:
         if (data2 >> 8) != 0:
             if waiting and index == 0x7040:
                 raise RuntimeError("Matching dynamometer firmware required (0x7040)")
+            if waiting and index == 0x7060:
+                raise RuntimeError("FAW position firmware required")
             raise RuntimeError(f"Read rejected: 0x{index:04X}")
         value = struct.unpack_from("<" + KINDS[index], frame.data, 4)[0]
         if not math.isfinite(value):
@@ -345,9 +374,15 @@ class DynoSession:
             if index == 0x7043:
                 self.rejected = value
                 expected = value
+            if index == 0x7047 and self.profile.mode == PLANNED_POSITION:
+                if abs(self.profile.target - value) > math.pi / 2:
+                    raise RuntimeError("position_travel_limit")
+                expected = value
             # The drive may quantize the configured cap down to a whole ADC count.
             matches = (expected - 0.04014 <= value <= expected + 0.00001 and value > 0
                        if index == 0x7018 else value == expected)
+            if index in (0x7060, 0x7061):
+                matches = math.isclose(value, expected, rel_tol=1e-6)
             if not matches:
                 detail = {0x7040: "Matching dynamometer firmware required", 0x7033: "Align rotor before locking",
                           0x7029: "Set output zero in MIT Maintenance", 0x7032: "Calibrate torque first"}.get(index, "Readback mismatch")
@@ -360,6 +395,10 @@ class DynoSession:
                     raise RuntimeError("Firmware rejected a motion command")
             elif index == 0x7047:
                 self.position = value
+            elif index == POSITION_STATE:
+                if not 0 <= value <= 3:
+                    raise RuntimeError("position_timeout")
+                self.position_state = value
             elif index == 0x701B:
                 self.velocity = value * self.profile.motor.ratio * 60 / math.tau
             else:

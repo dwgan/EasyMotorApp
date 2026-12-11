@@ -82,8 +82,23 @@ FAW_DYNO_TEXT = {
     "max_cap": ("使用固件最大限流", "Use firmware maximum"),
     "apply_target": ("应用目标", "Apply target"),
     "invalid_target": ("目标值超出范围，当前给定保持不变。", "Target out of range. The previous setpoint remains active."),
-    "position": ("位置控制", "Position control"),
-    "position_track": ("位置跟随", "Position tracking"),
+    "dyno_position": ("定位保持（测功机）", "Dynamometer position hold"),
+    "position": ("MIT 定位置", "MIT fixed position"),
+    "position_track": ("MIT 位置跟随", "MIT position tracking"),
+    "pos_deg_axis": ("输出轴 °", "output °"),
+    "position_travel_limit": ("试验未启动。当前位置与目标相差超过 90°。", "Test not started. Travel from the current position exceeds 90°."),
+    "planned_position_values": (
+        "目标角度 / 输出轴速度 / Iq 峰值 / 转矩 / 输出轴角度",
+        "Target angle / Output speed / Peak Iq / Torque / Output angle"),
+    "position_speed": ("输出轴速度上限 (°/s)", "Output speed limit (°/s)"),
+    "position_acceleration": ("输出轴加速度 (°/s²)", "Output acceleration (°/s²)"),
+    "planned_position_help": (
+        "目标角度相对已保存的关节零位。固件从当前位置规划轨迹，到位稳定后开始保持计时。配套 FAW 固件限制单次位移不超过 90°。",
+        "Target angle is relative to the stored joint zero. The drive plans from the current position and times the hold after settling. The FAW firmware limits travel to 90° per move."),
+    "FAW position firmware required": (
+        "试验未启动。请安装支持独立位置模式的 FAW 测功固件。",
+        "Test not started. Install the FAW dynamometer firmware with position hold support."),
+
     "target": ("目标 A", "Target A"), "second": ("目标 B", "Target B"),
     "period": ("三角轨迹周期 (s)", "Triangle period (s)"),
     "duration": ("试验时长 (s)", "Test duration (s)"),

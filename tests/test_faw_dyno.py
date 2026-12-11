@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from easymotor.features.faw_dyno import FawDynoPanel
 from easymotor.protocols.can_motor import CanFrame, make_id, split_id
-from easymotor.services.faw_dyno import DynoSession, KINDS, MAX_IQ, MODES, TestProfile, MOTOR_RPM_PER_RAD_S
+from easymotor.services.faw_dyno import DynoSession, KINDS, MAX_IQ, MODES, PLANNED_POSITION, POSITION_STATE, TestProfile, MOTOR_RPM_PER_RAD_S
 
 
 def profile(mode="speed", **changes):
@@ -34,7 +34,8 @@ class DynoTests(unittest.TestCase):
                 self.assertFalse(session.receive(self.reply(index, value), 0.011))
                 session.tick(0.051)
             self.assertEqual(session.waiting, (index, value))
-            self.assertTrue(session.receive(self.reply(index, value if value is not None else 7), 0.02))
+            response = value if value is not None else (0 if index == 0x7047 else 7)
+            self.assertTrue(session.receive(self.reply(index, response), 0.02))
         self.io.enable.assert_not_called()
         session.tick(0.03)
         self.io.enable.assert_called()
@@ -177,13 +178,18 @@ class DynoTests(unittest.TestCase):
                     self.assertIn(0x7033, reads)
                 elif mode.startswith("speed"):
                     self.assertTrue({0x7042, 0x700A} <= writes)
+                elif mode == PLANNED_POSITION:
+                    self.assertTrue({0x7060, 0x7061, 0x7062, 0x7064} <= writes)
+                    self.assertIn(0x7029, reads)
+                    self.assertNotIn(1, types)
+                    session.receive(self.reply(POSITION_STATE, 2), 2.0)
                 else:
                     self.assertIn(1, types)
                     self.assertIn(0x7029 if mode in ("position", "position_track") else 0x7032, reads)
                 for index, value in ((0x7043, 7), (0x701A, 0.0), (0x701B, 0.0), (0x7047, 0.0)):
                     session.receive(self.reply(index, value), 2.0)
                 session.last_send = session.last_feedback = 2.0
-                self.assertEqual(session.tick(2.05), mode != "position")
+                self.assertEqual(session.tick(2.05), mode not in ("position", PLANNED_POSITION))
 
     def test_signed_calibrated_torque_and_uncalibrated_rejection(self):
         session = self.begin("torque_track")
@@ -208,6 +214,30 @@ class DynoTests(unittest.TestCase):
         self.io.enable.assert_not_called()
         self.assertTrue(all(split_id(c.args[0].arbitration_id)[0] == 17
                             for c in self.io.send.call_args_list))
+
+    def test_planned_position_finishes_from_firmware_and_keeps_position_watchdog(self):
+        session = self.begin(PLANNED_POSITION)
+        for index, value in ((0x7043, 7), (0x701A, 0), (0x701B, 0), (0x7047, 1), (POSITION_STATE, 2)):
+            session.receive(self.reply(index, value), 4.0)
+        session.last_feedback = session.last_send = 4.0
+        self.assertFalse(session.tick(4.01))
+        session.receive(self.reply(POSITION_STATE, 3), 4.02)
+        self.assertTrue(session.tick(4.03))
+
+        session.last_param[0x7047] = 3.0
+        with self.assertRaisesRegex(RuntimeError, "0x7047"):
+            session.tick(4.04)
+
+    def test_planned_position_rejects_unmatched_firmware_and_excess_travel(self):
+        session = DynoSession(self.io, profile(PLANNED_POSITION), 0)
+        session.waiting = (0x7060, 0.1)
+        session.setup_read_sent = True
+        with self.assertRaisesRegex(RuntimeError, "position firmware required"):
+            session.receive(self.reply(0x7060, 0, status=1), 0.1)
+        session.waiting = (0x7047, None)
+        with self.assertRaisesRegex(RuntimeError, "position_travel_limit"):
+            session.receive(self.reply(0x7047, -1), 0.1)
+        self.io.enable.assert_not_called()
 
     def test_fixed_position_uses_joint_zero_and_mit_gains(self):
         p = profile("position", target=-1.25, kp=2, kd=0.5)
