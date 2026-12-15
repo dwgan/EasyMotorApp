@@ -868,6 +868,51 @@ def has_han(text: str) -> bool:
     return _HAN_RE.search(text) is not None
 
 
+FAULT_TABLES = {
+    "CAN Type 2": {
+        1: ("母线欠压", "Undervoltage"),
+        2: ("过流", "Overcurrent"),
+        4: ("过温", "Overtemperature"),
+        8: ("编码器或速度反馈异常", "Encoder or speed feedback fault"),
+        16: ("堵转或位置跟踪误差超限", "Stall or position tracking error"),
+        32: ("标定或关节零位无效", "Invalid calibration or joint zero"),
+    },
+    "CAN Type 21": {
+        1: ("过温", "Overtemperature"),
+        2: ("驱动保护", "Driver protection"),
+        4: ("母线欠压", "Undervoltage"),
+        8: ("母线过压", "Overvoltage"),
+        16: ("B 相电流异常", "Phase B current fault"),
+        32: ("C 相电流异常", "Phase C current fault"),
+        128: ("未标定", "Not calibrated"),
+        256: ("控制超时或底层故障", "Control timing or internal fault"),
+        512: ("启动或位置反馈异常", "Startup or feedback fault"),
+        16384: ("堵转、超速或位置跟踪误差超限", "Stall, overspeed or tracking error"),
+        65536: ("相电流过流", "Phase overcurrent"),
+    },
+    "RS485 ctrlerr": {
+        1: ("命令错误", "Command error"),
+        2: ("超时或反馈失效", "Timeout or invalid feedback"),
+        4: ("底层电机故障", "Motor control fault"),
+        8: ("超速", "Overspeed"),
+        16: ("堵转或位置跟踪误差超限", "Stall or position tracking error"),
+        32: ("MIT 限制触发", "MIT limit"),
+        64: ("零位异常", "Invalid zero"),
+        128: ("转矩标定异常", "Torque calibration fault"),
+    },
+}
+
+_EXACT_EN.update(pair for table in FAULT_TABLES.values() for pair in table.values())
+_EXACT_EN.update({
+    "故障码查询": "Fault lookup",
+    "无故障": "OK",
+    "未知位": "Unknown",
+    "含义": "Meaning",
+    "请输入十进制或 0x 开头的十六进制值": "Enter decimal or hexadecimal with 0x",
+    "FAW 定位保持时，实际角度超前或落后规划角度超过 5° 并持续 250 ms 会停机。请核对负载及减速轨迹，复位前导出诊断包。": "FAW position hold trips for tracking errors over 5° for 250 ms. Check load and deceleration. Export diagnostics before reset.",
+})
+
+
 def localize_legacy(text: object, language: str) -> str:
     """Translate established engineering text while preserving raw tokens."""
     source = str(text)

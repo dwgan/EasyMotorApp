@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from easymotor import fault_codes
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
@@ -618,6 +619,9 @@ class EasyMotorApp(tk.Tk):
             command=self.open_update_dialog,
         )
         self.update_button.pack(side=tk.LEFT)
+        self.fault_button = ttk.Button(footer, command=self.open_fault_codes,
+                                       text="Fault lookup" if self.language_var.get() == "en" else "故障码查询")
+        self.fault_button.pack(side=tk.LEFT, padx=6)
         self.dyno_stop_button = ttk.Button(footer, command=self.stop_motor)
         ttk.Label(
             footer,
@@ -1566,6 +1570,7 @@ class EasyMotorApp(tk.Tk):
         self.title(window_title(tr(self.language_var.get(), "app_title")))
         self.copyright_var.set(tr(self.language_var.get(), "copyright"))
         self.update_button.configure(text=tr(self.language_var.get(), "check_updates"))
+        self.fault_button.configure(text="Fault lookup" if self.language_var.get() == "en" else "故障码查询")
         self._refresh_localized_vars()
         self.cpu_load_var.set(self._format_cpu_load())
         self.encoder_models_var.set(self._format_encoder_models())
@@ -2466,6 +2471,8 @@ class EasyMotorApp(tk.Tk):
             # activity even when no earlier RUN feedback was received.
             motor_was_active = self._motor_activity_active() or feedback.mode == MODE_MOTOR
             self._apply_can_motor_state(feedback.mode, feedback.faults)
+            if not feedback.faults and not self.can_fault_latched:
+                self.fault_announced = False
             if self.mci_state == 10:
                 pass
             elif feedback.mode == MODE_RESET:
@@ -2521,6 +2528,8 @@ class EasyMotorApp(tk.Tk):
             if feedback.faults and motor_was_active and not self.stop_pending:
                 self._append_log("error", "CAN feedback reported a fault; requesting stop.\n", "can")
                 self.stop_motor()
+            if feedback.faults:
+                self.report_fault_code("CAN Type 2", feedback.faults, motor_was_active)
             self._update_control_state()
             return
         self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
@@ -2538,6 +2547,7 @@ class EasyMotorApp(tk.Tk):
                 self.stop_motor()
             if fault.fault:
                 self._update_control_state()
+                self.report_fault_code("CAN Type 21", fault.fault, motor_was_active)
 
     def _apply_can_motor_state(self, mode: int, faults: int) -> None:
         # RESET describes the protocol mode, not an assertion of healthy IDLE.
@@ -4831,6 +4841,26 @@ class EasyMotorApp(tk.Tk):
             self._append_log("error", f"CAN temperature read failed: {exc}\n", "can")
         finally:
             self.after(250 if not self._firmware_needs_feedback() else 1000, self._temperature_poll_tick)
+
+    def report_fault_code(self, source, value, active):
+        if "fault_button" not in self.__dict__:
+            return
+        event = (source, value)
+        if self.__dict__.get("last_fault_code") == event and self.__dict__.get("fault_announced"):
+            return
+        self.last_fault_code = event
+        meaning = fault_codes.decode(source, value, self.language_var.get() == "en")
+        self._append_log("error", f"{source} 0x{value:02X} {meaning}\n", "can")
+        if active and not self.__dict__.get("fault_announced"):
+            self.fault_announced = True
+            self.after_idle(self.open_fault_codes)
+
+    def open_fault_codes(self):
+        previous = self.__dict__.get("fault_window")
+        if previous is not None and previous.winfo_exists():
+            previous.destroy()
+        event = self.__dict__.get("last_fault_code", ("CAN Type 2", 0))
+        self.fault_window = fault_codes.show_codes(self, self.language_var.get() == "en", *event)
 
     def open_update_dialog(self) -> None:
         if self.update_dialog is not None:
