@@ -1,6 +1,8 @@
 import csv
 import io
 import json
+import math
+import time
 from pathlib import Path
 import struct
 import tempfile
@@ -10,6 +12,8 @@ from unittest.mock import Mock, patch
 import zipfile
 
 from easymotor.features.faw_dyno import FawDynoPanel
+from easymotor.can_units import CanUnits
+from easymotor.services.faw_dyno import MODES, PLANNED_POSITION
 from easymotor.protocols.can_motor import CanFrame, make_id
 
 
@@ -38,6 +42,40 @@ class FawDiagnosticsTests(unittest.TestCase):
             samples = list(csv.DictReader(io.StringIO(archive.read("samples.csv").decode("utf-8-sig"))))
             events = archive.read("events.log").decode()
         return metadata, samples, events
+
+    def test_final_sample_is_recorded_before_stop_and_converts_units(self):
+        panel = self.panel
+        panel.combo.current(MODES.index(PLANNED_POSITION))
+        panel._select_mode()
+        panel.fields["target"].set("90")
+        panel.start()
+        panel.after_cancel(panel.timer_id)
+        session = panel.session
+        session.phase = "run"
+        session.configured = True
+        session.start_time = session.last_send = session.last_feedback = time.monotonic()
+        session.last_param[0x7043] = session.start_time
+        session.target = session.profile.target
+        state = struct.pack("<H2x4B", 0x7063, 3, 81, 91, 120)
+        panel.receive(CanFrame(make_id(17, 127, 253), state))
+        panel.next_sample = math.inf
+        panel._tick()
+        self.assertIs(panel.session, session)
+        panel.after_cancel(panel.timer_id)
+        data = struct.pack("<H2xf", 0x7047, math.radians(90.004))
+        panel.receive(CanFrame(make_id(17, 127, 253), data))
+        panel._tick()
+        self.assertIsNone(panel.session)
+        self.assertIn("+0.0040", panel.status.get())
+        meta, samples, events = self.read_zip()
+        self.assertAlmostEqual(float(samples[-1]["output_deg"]), 90.004, places=4)
+        self.assertAlmostEqual(meta["final_error_rad"], math.radians(0.004), places=6)
+        self.assertEqual(meta["verdict"], "precision_pass")
+        self.assertAlmostEqual(meta["hold_stats"]["peak_abs_rad"], math.radians(.008))
+        self.assertAlmostEqual(meta["hold_stats"]["mean_rad"], math.radians(-.001))
+        self.assertAlmostEqual(meta["hold_stats"]["peak_to_peak_rad"], math.radians(.012))
+        panel.set_units(CanUnits.SI)
+        self.assertIn("+0.000070 rad", panel.status.get())
 
     def test_setup_rejection_has_no_sample_but_preserves_version_and_reason(self):
         panel = self.panel

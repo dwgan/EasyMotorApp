@@ -289,12 +289,12 @@ class AppModeInterfaceTests(unittest.TestCase):
         render_source = source[render_start:render_end]
         self.assertNotIn("board_temperature_c", render_source)
         self.assertNotIn("motor_temperature_c", render_source)
-        self.assertIn("feedback.velocity_rad_s: .4f", render_source)
+        self.assertIn("self.can_units.feedback(feedback)", render_source)
 
         mit_source = Path("easymotor/features/mit_bench/panel.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn("feedback.velocity_rad_s: .4f", mit_source)
+        self.assertIn("self.units.feedback(feedback)", mit_source)
         self.assertIn('font=("Consolas", 10)', mit_source)
 
     def test_rs485_raw_diagnostics_are_collapsed_by_default(self):

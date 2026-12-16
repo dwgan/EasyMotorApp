@@ -15,6 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 import zipfile
 
+from easymotor.can_units import CanUnits, convert_entry
 from easymotor.i18n import FAW_DYNO_TEXT as LABELS
 from easymotor.protocols.can_motor import format_frame, split_id
 from easymotor.version import __version__
@@ -35,6 +36,7 @@ class FawDynoPanel(ttk.Frame):
     def __init__(self, parent, language, transport, ready, stop, changed, operation_log=None):
         super().__init__(parent, padding=12)
         self.language = language
+        self.units = CanUnits.ENGINEERING
         self.transport = transport
         self.ready = ready
         self.stop_motor = stop
@@ -77,7 +79,7 @@ class FawDynoPanel(ttk.Frame):
         ttk.Label(self, textvariable=self.hint, wraplength=640).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 8))
         defaults = {"target": "0", "second": "0", "period": "2", "duration": "1",
                     "cap": "1", "acceleration": "300", "kp": "1", "kd": "0",
-                    "position_speed": "5", "position_acceleration": "10"}
+                    "position_speed": "15", "position_acceleration": "30"}
         for i, (key, default) in enumerate(defaults.items()):
             row, col = 2 + i // 2, (i % 2) * 2
             self.labels[key] = ttk.Label(self)
@@ -95,7 +97,10 @@ class FawDynoPanel(ttk.Frame):
                                       ("max_cap", self.use_max_cap))):
             self.buttons[key] = ttk.Button(buttons, command=fn)
             self.buttons[key].grid(row=0, column=i, padx=(0, 8))
-        ttk.Label(self, textvariable=self.status, wraplength=660).grid(row=8, column=0, columnspan=4, sticky="w")
+        self.status_label = ttk.Label(self, textvariable=self.status, wraplength=660)
+        self.status_label.grid(row=8, column=0, columnspan=4, sticky="w")
+        self.quality = tk.StringVar()
+        ttk.Label(self, textvariable=self.quality).grid(row=12, column=0, columnspan=4, sticky="w")
         self.value_label = ttk.Label(self)
         self.value_label.grid(row=9, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(self, textvariable=self.values).grid(row=10, column=0, columnspan=4, sticky="w")
@@ -103,11 +108,106 @@ class FawDynoPanel(ttk.Frame):
         self.refresh_language()
 
     def _t(self, key):
+        if self.units is CanUnits.SI and key + "_si" in LABELS:
+            key += "_si"
         return LABELS[key][0 if self.language().startswith("zh") else 1]
+
+    def set_units(self, units):
+        if self.units == units:
+            return
+        for key in ("position_speed", "position_acceleration"):
+            convert_entry(self.fields[key], self.units.to_rpm, units.from_rpm)
+        convert_entry(self.fields["acceleration"], self._speed_ramp, units.from_rpm)
+        for key in ("target", "second"):
+            if self.mode in SPEED:
+                convert_entry(self.fields[key], self.units.to_rpm, units.from_rpm)
+            elif self.mode in POSITION or self.mode == PLANNED_POSITION:
+                convert_entry(self.fields[key], self.units.to_rad, units.from_rad)
+        self.units = units
+        self.refresh_language()
+        if self.rows:
+            self._show_sample(self.rows[-1])
+
+    def _input(self, key):
+        value = float(self.fields[key].get())
+        if key in ("target", "second"):
+            if self.mode in POSITION or self.mode == PLANNED_POSITION:
+                return self.units.to_rad(value)
+            if self.mode not in SPEED:
+                return value
+        elif key not in ("acceleration", "position_speed", "position_acceleration"):
+            return value
+        return self._speed_ramp(value) if key == "acceleration" else self.units.to_rpm(value)
+
+    def _speed_ramp(self, value):
+        rpm = self.units.to_rpm(value)
+        if self.units is CanUnits.SI and math.isfinite(rpm):
+            if 1 <= rpm <= self.motor.max_acceleration:
+                return round(rpm)
+        return rpm
+
+    def _target_unit(self, mode):
+        if mode in SPEED:
+            return self.units.speed
+        if mode in TORQUE:
+            return "N·m"
+        return "A" if mode == "locked" else self.units.angle
+
+    def _converted(self, row):
+        elapsed, mode, target, velocity, iq, torque, position, *rms = row
+        if mode in SPEED:
+            target = self.units.from_rpm(target)
+        elif mode in POSITION or mode == PLANNED_POSITION:
+            target = self.units.from_rad(target)
+        if velocity is not None:
+            velocity = self.units.from_rpm(velocity)
+        if position is not None:
+            position = self.units.from_rad(position)
+        return elapsed, mode, target, velocity, iq, torque, position, *rms
+
+    def _show_sample(self, row):
+        elapsed, mode, *values = self._converted(row)
+        suffixes = (self._target_unit(mode), self.units.speed, "A", "N·m", self.units.angle)
+        self.values.set(f"{elapsed:.2f} s    " + "  /  ".join(
+            "—" if value is None else f"{value:.3f} {suffix}"
+            for value, suffix in zip(values, suffixes)))
+
+    def _write_samples(self, writer, rows):
+        header = list(CSV_HEADER)
+        mode = rows[0][1] if rows else self.mode
+        header[2] = "target_" + self._target_unit(mode).replace("°", "deg").replace("/", "_").replace("·", "")
+        header[3] = "motor_rpm" if self.units is CanUnits.ENGINEERING else "motor_rad_s"
+        header[6] = "output_deg" if self.units is CanUnits.ENGINEERING else "output_rad"
+        writer.writerow(header)
+        writer.writerows(self._converted(row) for row in rows)
+
+    def _status_text(self, key):
+        if key in ("setup_mismatch", "retry_idle"):
+            details = self._t("setup_details").format(**self.report["setup_events"][-1])
+            return self._t(key) + "  " + details
+        if key == "final_result":
+            position = self.units.from_rad(self.report["final_position_rad"])
+            error = self.units.from_rad(self.report["final_error_rad"])
+            digits = 6 if self.units is CanUnits.SI else 4
+            tolerance = self.units.from_rad(self.report["tolerance_rad"])
+            result = self._t(key).format(verdict=self._t(self.report["verdict"]),
+                                         tolerance=f"±{tolerance:.{digits}f} {self.units.angle}",
+                                         position=f"{position:.{digits}f} {self.units.angle}",
+                                         error=f"{error:+.{digits}f} {self.units.angle}")
+            stats = self.report["hold_stats"]
+            if stats is None:
+                return result + "\n" + self._t("precision_missing")
+            peak = self.units.from_rad(stats["peak_abs_rad"])
+            mean = self.units.from_rad(stats["mean_rad"])
+            span = self.units.from_rad(stats["peak_to_peak_rad"])
+            return result + "\n" + self._t("precision_stats").format(
+                peak=f"{peak:.{digits}f}", mean=f"{mean:+.{digits}f}",
+                span=f"{span:.{digits}f}", unit=self.units.angle)
+        return self._t(key).format(limit=self.motor.current_limit(self.mode)) if key in LABELS else key
 
     def _report(self, key, kind, detail=""):
         self.status_key = key
-        message = self._t(key).format(limit=self.motor.current_limit(self.mode)) if key in LABELS else key
+        message = self._status_text(key)
         self.status.set(message)
         if self.operation_log is not None:
             self.operation_log(kind, f"{self.motor.name}: {message}{detail}\n")
@@ -117,7 +217,7 @@ class FawDynoPanel(ttk.Frame):
 
     def _select_motor(self, event=None):
         self.motor = DYNO_MOTORS[self.motor_combo.current()]
-        self.fields["acceleration"].set(str(min(300, self.motor.max_acceleration)))
+        self.fields["acceleration"].set(str(self.units.from_rpm(min(300, self.motor.max_acceleration))))
         if self.mode not in self._available_modes():
             self.mode = MODES[0]
         self.refresh_language()
@@ -154,7 +254,7 @@ class FawDynoPanel(ttk.Frame):
         self.combo.current(modes.index(self.mode))
         mode = self.mode
         axis = ("speed_axis" if mode in SPEED else "torque_axis" if mode in TORQUE
-                else "iq_axis" if mode == "locked" else "pos_deg_axis" if mode == PLANNED_POSITION else "pos_axis")
+                else "iq_axis" if mode == "locked" else "pos_deg_axis" if self.units is CanUnits.ENGINEERING else "pos_axis")
         hint = ("speed_help" if mode in SPEED else "torque_help" if mode in TORQUE
                 else "lock_help" if mode == "locked" else "planned_position_help" if mode == PLANNED_POSITION else "pos_help")
         self.hint.set(self._t(hint).format(ratio=self.motor.ratio, limit=self.motor.locked_peak) + "\n" + self._t("phase_trip_note"))
@@ -181,7 +281,7 @@ class FawDynoPanel(ttk.Frame):
             button.configure(text=self._t(key))
         self.value_label.configure(text=self._t("planned_position_values" if mode == PLANNED_POSITION else "values"))
         if self.status_key in LABELS:
-            self.status.set(self._t(self.status_key).format(limit=self.motor.current_limit(mode)))
+            self.status.set(self._status_text(self.status_key))
         self._enabled_state()
 
     def _enabled_state(self):
@@ -203,16 +303,17 @@ class FawDynoPanel(ttk.Frame):
         if session is None or session.phase != "run" or session.profile.mode not in ("speed", "position", "torque"):
             return
         try:
-            updated = replace(session.profile, target=float(self.fields["target"].get()))
+            updated = replace(session.profile, target=self._input("target"))
             updated.validate()
         except (ValueError, OverflowError):
-            self.hint.set(self._t("invalid_live_speed").replace("3000", str(self.motor.max_rpm)) if self.mode == "speed" else self._t("invalid_target"))
+            self.hint.set(self._t("invalid_target"))
             return
         previous = session.profile.target
         session.profile = updated
         self.refresh_language()
         if self.operation_log is not None and previous != updated.target:
-            self.operation_log("event", f"{self.motor.name}: {self.mode} target {previous:g} -> {updated.target:g} {self.report['target_unit']}\n")
+            convert = self.units.from_rpm if self.mode in SPEED else self.units.from_rad if self.mode in POSITION else float
+            self.operation_log("event", f"{self.motor.name}: {self.mode} target {convert(previous):g} -> {convert(updated.target):g} {self._target_unit(self.mode)}\n")
 
     def observe_log(self, channel, tag, timestamp, text):
         line = f"[{timestamp}] [{channel.upper()}] [{tag}] {text.rstrip()}\n"
@@ -250,12 +351,12 @@ class FawDynoPanel(ttk.Frame):
             "motor": self.motor.name, "gear_ratio": self.motor.ratio, "format_version": 1, "requested_at": _now(), "ended_at": None,
             "run_started_at": None, "run_elapsed_s": None, "reason": None,
             "mode": mode, "entered_settings": {key: self.fields[key].get() for key in keys},
-            "target_unit": ("motor rpm" if mode in SPEED else "output Nm" if mode in TORQUE
-                            else "Iq A peak" if mode == "locked" else "output deg" if mode == PLANNED_POSITION else "output rad"),
+            "target_unit": ("Iq A peak" if mode == "locked" else
+                            ("motor " if mode in SPEED else "output ") + self._target_unit(mode)),
             "current_limit_unit": "Iq A peak" if mode == "locked" else "phase A RMS equivalent",
             "duration_period_unit": "s",
-            "acceleration_unit": "output deg/s²" if mode == PLANNED_POSITION else "motor rpm/s",
-            "position_speed_unit": "output deg/s" if mode == PLANNED_POSITION else None,
+            "acceleration_unit": "motor " + self.units.acceleration,
+            "position_speed_unit": "motor " + self.units.speed if mode == PLANNED_POSITION else None,
             "kp_unit": "Nm/rad", "kd_unit": "Nm s/rad",
             "app_version": __version__, "app_file": Path(
                 sys.executable if getattr(sys, "frozen", False) else sys.argv[0]).name,
@@ -266,16 +367,44 @@ class FawDynoPanel(ttk.Frame):
         for line in self.log_context:
             self._record_line("[before start] " + line)
 
+    def _update_quality(self, session):
+        stats = session.poll_stats.values()
+        self.quality.set(self._t("can_quality").format(
+            sum(item.requests for item in stats), sum(item.responses for item in stats),
+            sum(item.retries for item in stats), sum(item.recovered for item in stats),
+            max(item.max_wait_ms for item in stats)))
+
+    def _delay_text(self, session, now, expired=False):
+        names = {0x7043: "reject_read", 0x701B: "speed_read", 0x7047: "angle_read", 0x7063: "phase_read"}
+        details = []
+        for index in session.delayed(now, 0.8 if expired else 0.5):
+            name = self._t(names[index]) if index in names else "Iq"
+            age = (now - session.last_param.get(index, session.start_time)) * 1000
+            retries = max(0, session.poll_stats[index].attempts - 1)
+            details.append(f"{name} 0x{index:04X} {age:.0f} ms ({self._t('retry_count')} {retries})")
+        if not details:
+            return ""
+        return self._t("can_expired" if expired else "can_delayed") + "  " + ", ".join(details)
+
     def _end_report(self, reason):
         if self.report is None or self.report["ended_at"] is not None:
             return
         self.report["ended_at"] = _now()
         self.report["reason"] = reason
-        self.report["reason_display"] = self._t(reason).format(limit=self.motor.current_limit(self.mode)) if reason in LABELS else reason
+        if self.session is not None:
+            if self.session.profile.mode == PLANNED_POSITION and reason != "final_result":
+                self.report["verdict"] = "precision_incomplete" if reason == "precision_incomplete" else "precision_unverified"
+            self.report.update(startup_phase=self.session.phase, setup_events=self.session.setup_events,
+                               enable_sent=self.session.enable_at is not None,
+                               last_enable_mode=self.session.enable_mode)
+        self.report["reason_display"] = self._status_text(reason)
         if self.session is not None and self.session.start_time is not None:
             now = time.monotonic()
             session = self.session
             self.report["run_elapsed_s"] = round(now - session.start_time, 4)
+            self.report["can_polls"] = {f"0x{index:04X}": item.summary(now)
+                                        for index, item in session.poll_stats.items()}
+            self._update_quality(session)
             reader_time = getattr(session.transport, "node_feedback_received_at", None)
             self.report["last_type2_reader_age_ms"] = (
                 round((now - reader_time) * 1000, 1)
@@ -291,6 +420,8 @@ class FawDynoPanel(ttk.Frame):
             return
         self.refresh_language()
         self._begin_report()
+        self.quality.set("")
+        self.status_label.configure(foreground="")
         if not self.ready():
             self._end_report("cannot")
             self._report("cannot", "error")
@@ -311,9 +442,15 @@ class FawDynoPanel(ttk.Frame):
                          "error", f" [{entered_cap}]")
             return
         try:
-            value = lambda key: float(self.fields[key].get())
+            value = self._input
             planned = self.mode == PLANNED_POSITION
-            target = math.radians(value("target")) if planned else value("target")
+            target = value("target")
+            if planned:
+                if not -10 * math.tau <= target <= 10 * math.tau:
+                    raise ValueError(self._t("position_target_range"))
+                if not (3 <= value("position_speed") <= self.motor.max_rpm and
+                        3 <= value("position_acceleration") <= self.motor.max_acceleration):
+                    raise ValueError(self._t("position_rate_range"))
             profile = TestProfile(self.mode, target,
                                   value("second") if self.mode in TRACKING else 0,
                                   value("period") if self.mode in TRACKING else 1, value("duration"),
@@ -321,9 +458,10 @@ class FawDynoPanel(ttk.Frame):
                                   value("acceleration") if self.mode in SPEED else 1,
                                   value("kp") if self.mode in POSITION else 0,
                                   value("kd") if self.mode in POSITION else 0, self.motor,
-                                  position_speed_rad_s=math.radians(value("position_speed")) if planned else 0,
-                                  position_acceleration_rad_s2=math.radians(value("position_acceleration")) if planned else 0)
+                                  position_speed_rad_s=math.radians(value("position_speed") * 6 / self.motor.ratio) if planned else 0,
+                                  position_acceleration_rad_s2=math.radians(value("position_acceleration") * 6 / self.motor.ratio) if planned else 0)
             self.session = DynoSession(self.transport(), profile, time.monotonic())
+            self.report["setup_events"] = self.session.setup_events
         except (ValueError, OverflowError) as exc:
             self._end_report(str(exc))
             self._report(str(exc), "error")
@@ -346,7 +484,9 @@ class FawDynoPanel(ttk.Frame):
             return
         try:
             now = time.monotonic()
-            if session.tick(now):
+            complete = session.tick(now)
+            final = complete and session.final_position is not None
+            if complete and not final:
                 self.finish("done")
                 return
             self.status_key = session.phase
@@ -354,33 +494,34 @@ class FawDynoPanel(ttk.Frame):
                 self.status_key = "position_approach" if session.hold_started is None else "position_hold"
             if session.phase == "run" and self.mode == PLANNED_POSITION:
                 self.status_key = "position_hold" if session.position_state == 2 else "position_approach"
-            self.status.set(self._t(self.status_key))
-            if session.start_time is not None and session.target is not None and now >= self.next_sample:
+                if session.final_read_at is not None:
+                    self.status_key = "final_read"
+            warning = self._delay_text(session, now) if session.phase == "run" else ""
+            self.status_label.configure(foreground="#996000" if warning else "")
+            self.status.set(warning or self._status_text(self.status_key))
+            if final:
+                now = session.last_param[0x7047]
+                self.report.update(session.precision_result(), final_sample_elapsed_s=now - session.start_time)
+            if session.start_time is not None and session.target is not None and (final or now >= self.next_sample):
+                self._update_quality(session)
                 elapsed = now - session.start_time
                 torque = session.torque if session.calibrated else None
-                target = math.degrees(session.target) if self.mode == PLANNED_POSITION else session.target
-                readings = (target, session.velocity, session.iq, torque, session.position)
+                readings = (session.target, session.velocity, session.iq, torque, session.position)
                 rms = session.rms(now)
                 self.rows.append((elapsed, self.mode, *readings, *rms))
                 self.rms_text.set("U / V / W RMS    " + "  /  ".join(
                     "—" if v is None else f"{v:.3f} A" for v in rms))
-                unit = ("rpm" if self.mode in SPEED else "N·m" if self.mode in TORQUE else
-                        "A" if self.mode == "locked" else "°" if self.mode == PLANNED_POSITION else "rad")
-                def fmt(number, suffix):
-                    return "—" if number is None else f"{number:.3f} {suffix}"
-                display = readings
-                units = (unit, "rpm", "A", "N·m", "rad")
-                if self.mode == PLANNED_POSITION:
-                    output_speed = None if session.velocity is None else session.velocity * 6 / self.motor.ratio
-                    output_angle = None if session.position is None else math.degrees(session.position)
-                    display = (target, output_speed, session.iq, torque, output_angle)
-                    units = ("°", "°/s", "A", "N·m", "°")
-                self.values.set(f"{elapsed:.2f} s    " + "  /  ".join(
-                    fmt(number, suffix) for number, suffix in zip(display, units)))
+                self._show_sample(self.rows[-1])
                 self.next_sample = now + 0.1
+            if final:
+                self.finish("final_result")
+                return
             self.timer_id = self.after(20, self._tick)
         except (ValueError, OSError, RuntimeError) as exc:
-            self.finish(str(exc))
+            reason = str(exc)
+            if reason.startswith("Dynamometer telemetry timed out"):
+                reason = self._delay_text(session, now, expired=True) or reason
+            self.finish(reason)
 
     def receive(self, frame):
         if self.session is None:
@@ -397,7 +538,12 @@ class FawDynoPanel(ttk.Frame):
                     self.last_feedback_status = source
                     self._record_line(f"[{_now()}] [CAN] status RX {format_frame(frame)}\n")
             was_running = session.start_time is not None
+            checks_before = len(session.setup_events)
             consumed = session.receive(frame, time.monotonic())
+            if len(session.setup_events) > checks_before and self.operation_log is not None:
+                check = session.setup_events[-1]
+                if not check["matched"] or check["retries"] or check["index"] == "0x7005":
+                    self.operation_log("event", self._t("setup_details").format(**check) + "\n")
             if not was_running and session.start_time is not None:
                 self.report["run_started_at"] = _now()
                 self._enabled_state()
@@ -422,7 +568,14 @@ class FawDynoPanel(ttk.Frame):
         if self.session and self.session.configured:
             self.stop_motor()
         self.cancel()
-        self._report(reason, "event" if reason == "done" else "error")
+        passed = reason == "done"
+        if reason == "final_result":
+            verdict = self.report["verdict"]
+            passed = verdict == "precision_pass"
+            colour = {"precision_pass": "#167343", "precision_fail": "#ab2424",
+                      "precision_unverified": "#996000"}[verdict]
+            self.status_label.configure(foreground=colour)
+        self._report(reason, "event" if passed else "error")
         self.changed()
 
     def export(self):
@@ -432,8 +585,7 @@ class FawDynoPanel(ttk.Frame):
         try:
             with open(dest, "w", newline="", encoding="utf-8-sig") as output:
                 writer = csv.writer(output)
-                writer.writerow(CSV_HEADER)
-                writer.writerows(self.rows)
+                self._write_samples(writer, self.rows)
         except OSError as exc:
             messagebox.showerror("CSV", str(exc), parent=self)
 
@@ -454,12 +606,12 @@ class FawDynoPanel(ttk.Frame):
     def _write_diagnostics(self, dest):
         samples = io.StringIO(newline="")
         writer = csv.writer(samples)
-        writer.writerow(CSV_HEADER)
-        writer.writerows(self.report_rows)
+        self._write_samples(writer, self.report_rows)
         omitted = self.report_log_count - len(self.report_log_head) - len(self.report_log_tail)
         gap = [f"[{omitted} intermediate log entries omitted]\n"] if omitted else []
         events = "".join([*self.report_log_head, *gap, *self.report_log_tail])
         metadata = dict(self.report, sample_count=len(self.report_rows), omitted_log_entries=omitted)
+        metadata["sample_units"] = self.units.value
         # A write error must leave any previously exported file intact.
         path = dest.parent / f".faw-export-{uuid4().hex}.tmp"
         temporary = path.open("xb")

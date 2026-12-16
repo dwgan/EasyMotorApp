@@ -27,16 +27,21 @@ class DynoTests(unittest.TestCase):
         return CanFrame(make_id(2, 21 + (mode << 14), 253), bytes.fromhex("8000800080000000"))
 
     def begin(self, mode):
-        session = DynoSession(self.io, profile(mode), 0)
+        now = -1.4
+        session = DynoSession(self.io, profile(mode), now)
         for index, value, write in list(session.checks):
-            session.tick(0.01)
+            session.tick(now)
             if write:
-                self.assertFalse(session.receive(self.reply(index, value), 0.011))
-                session.tick(0.051)
+                self.assertFalse(session.receive(self.reply(index, value), now + .01))
+                session.tick(now + .05)
             self.assertEqual(session.waiting, (index, value))
             response = value if value is not None else (0 if index == 0x7047 else 7)
-            self.assertTrue(session.receive(self.reply(index, response), 0.02))
+            self.assertTrue(session.receive(self.reply(index, response), now + .06))
+            now += .08
         self.io.enable.assert_not_called()
+        session.tick(-0.02)
+        self.io.enable.assert_not_called()
+        session.receive(self.feedback(mode=0), 0.01)
         session.tick(0.03)
         self.io.enable.assert_called()
         self.assertIsNone(session.target)
@@ -55,7 +60,81 @@ class DynoTests(unittest.TestCase):
         self.io.enable.assert_not_called()
         self.assertTrue(session.receive(self.reply(0x7018, 10), .32))
         session.tick(.33)
+        self.io.enable.assert_not_called()
+        session.receive(self.feedback(mode=0), .35)
+        session.tick(.38)
         self.io.enable.assert_called_once()
+
+    def test_mode_write_retry_and_single_enable(self):
+        session = DynoSession(self.io, profile(PLANNED_POSITION), 0)
+        session.checks.clear()
+        session.checks.append((0x7005, 0x40, True))
+        session.tick(0)
+        session.tick(.05)
+        session.receive(self.reply(0x7005, 0), .06)
+        session.tick(.08)
+        self.io.query_status.assert_called_once()
+        session.receive(self.feedback(mode=0), .09)
+        session.tick(.13)
+        self.assertEqual(self.io.send.call_args.args[0].data[4], 0x40)
+        session.tick(.18)
+        session.receive(self.reply(0x7005, 0x40), .19)
+        session.tick(.21)
+        self.io.set_active_report.assert_called_once_with(True)
+        self.io.enable.assert_not_called()
+        session.receive(self.feedback(mode=0), .22)
+        session.tick(.23)
+        self.io.enable.assert_not_called()
+        session.tick(.26)
+        session.tick(.50)
+        session.receive(self.feedback(mode=0), 1.24)
+        with self.assertRaisesRegex(RuntimeError, "enable_idle"):
+            session.tick(1.27)
+        self.io.enable.assert_called_once()
+        self.assertEqual(session.setup_events[-1]["retries"], 1)
+
+    def test_retry_limit_and_missing_idle_block_enable(self):
+        session = DynoSession(self.io, profile(), 0)
+        session.checks.clear()
+        session.checks.append((0x7005, 2, True))
+        session.tick(0)
+        for attempt in range(3):
+            now = attempt * .2
+            session.tick(now + .05)
+            session.receive(self.reply(0x7005, 0), now + .06)
+            session.tick(now + .08)
+            session.receive(self.feedback(mode=0), now + .09)
+            session.tick(now + .14)
+        session.tick(.61)
+        with self.assertRaisesRegex(RuntimeError, "setup_mismatch"):
+            session.receive(self.reply(0x7005, 0), .62)
+        self.assertEqual(session.write_retries, 3)
+        session = DynoSession(self.io, profile(), 0)
+        session.checks.clear()
+        session.tick(0)
+        with self.assertRaisesRegex(RuntimeError, "idle_unconfirmed"):
+            session.tick(1.01)
+        self.io.enable.assert_not_called()
+
+    def test_enable_without_reply_only_polls_status(self):
+        session = DynoSession(self.io, profile(), 0)
+        session.checks.clear()
+        session.tick(0)
+        session.receive(self.feedback(mode=0), .01)
+        session.tick(.05)
+        session.tick(.3)
+        self.io.query_status.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "enable_no_feedback"):
+            session.tick(1.06)
+        self.io.enable.assert_called_once()
+
+    def test_non_idle_before_enable_cancels_handshake(self):
+        session = DynoSession(self.io, profile(), 0)
+        session.checks.clear()
+        session.tick(0)
+        with self.assertRaisesRegex(RuntimeError, "left IDLE"):
+            session.receive(self.feedback(), .01)
+        self.io.enable.assert_not_called()
 
     def test_missing_reject_counter_preempts_optional_reads(self):
         session = self.begin("speed")
@@ -75,6 +154,23 @@ class DynoTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "before motion could be confirmed"):
                 session.tick(.06)
             self.io.send.assert_not_called()
+
+    def test_iq_retries_before_watchdog_and_late_response_recovers(self):
+        session = self.begin("speed")
+        now = session.start_time
+        for index in session.required_telemetry:
+            session.poll_sent[index] = now
+            session.last_param[index] = now
+        stats = session.poll_stats[0x701A]
+        stats.sent(now)
+        for elapsed in (0.1, 0.3):
+            self.assertEqual(session._next_poll(now + elapsed), 0x701A)
+            stats.sent(now + elapsed)
+            session.poll_sent[0x701A] = now + elapsed
+        self.assertIn(0x701A, session.delayed(now + 0.51))
+        session.receive(self.reply(0x701A, 0.6), now + 0.52)
+        self.assertNotIn(0x701A, session.delayed(now + 0.53))
+        self.assertEqual((stats.retries, stats.recovered, stats.max_wait_ms), (2, 1, 520))
 
     def test_paced_run_survives_lost_reads_without_hiding_required_timeouts(self):
         for lost_position in (False, True):
@@ -222,11 +318,38 @@ class DynoTests(unittest.TestCase):
         session.last_feedback = session.last_send = 4.0
         self.assertFalse(session.tick(4.01))
         session.receive(self.reply(POSITION_STATE, 3), 4.02)
-        self.assertTrue(session.tick(4.03))
+        self.assertFalse(session.tick(4.03))
+        frame = self.io.send.call_args.args[0]
+        self.assertEqual(split_id(frame.arbitration_id)[0], 17)
+        self.assertEqual(int.from_bytes(frame.data[:2], "little"), 0x7047)
+        self.assertIsNone(session.final_position)
+        session.receive(self.reply(0x7047, 1.001), 4.035)
+        self.assertTrue(session.tick(4.04))
+        self.assertAlmostEqual(session.final_position, 1.001, places=6)
 
         session.last_param[0x7047] = 3.0
         with self.assertRaisesRegex(RuntimeError, "0x7047"):
             session.tick(4.04)
+
+    def test_precision_verdict_requires_hold_statistics_and_final_read(self):
+        session = self.begin(PLANNED_POSITION)
+        session.receive(self.reply(POSITION_STATE, 3), .1)
+        session.final_position = session.profile.target + math.radians(.004)
+        self.assertEqual(session.precision_result()["verdict"], "precision_unverified")
+        session.final_position = session.profile.target + math.radians(.2551)
+        self.assertEqual(session.precision_result()["verdict"], "precision_fail")
+        session.hold_stats = {"peak_abs_rad": math.radians(.009)}
+        self.assertEqual(session.precision_result()["verdict"], "precision_fail")
+
+    def test_final_read_timeout_cannot_use_the_last_poll(self):
+        session = self.begin(PLANNED_POSITION)
+        for index, value in ((0x7043, 7), (0x7047, 1), (POSITION_STATE, 3)):
+            session.receive(self.reply(index, value), 0.06)
+        self.assertFalse(session.tick(0.07))
+        self.assertFalse(session.tick(0.13))
+        with self.assertRaisesRegex(RuntimeError, "final_unconfirmed"):
+            session.tick(0.23)
+        self.assertIsNone(session.final_position)
 
     def test_planned_position_rejects_unmatched_firmware_and_excess_travel(self):
         session = DynoSession(self.io, profile(PLANNED_POSITION), 0)
@@ -236,7 +359,12 @@ class DynoTests(unittest.TestCase):
             session.receive(self.reply(0x7060, 0, status=1), 0.1)
         session.waiting = (0x7047, None)
         with self.assertRaisesRegex(RuntimeError, "position_travel_limit"):
-            session.receive(self.reply(0x7047, -1), 0.1)
+            session.receive(self.reply(0x7047, -63), 0.1)
+        session.receive(self.reply(0x7047, -1), 0.1)
+        self.assertEqual(session.checks[0], (0x7065, 10 * math.tau, False))
+        session.waiting = (0x7065, 10 * math.tau)
+        with self.assertRaisesRegex(RuntimeError, "position_firmware"):
+            session.receive(self.reply(0x7065, 0, status=1), 0.2)
         self.io.enable.assert_not_called()
 
     def test_fixed_position_uses_joint_zero_and_mit_gains(self):

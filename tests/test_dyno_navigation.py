@@ -77,8 +77,8 @@ class DynoNavigationTests(unittest.TestCase):
         session = panel.session
         commands = []
 
-        def feedback():
-            frame = CanFrame(make_id(2, 127 | (2 << 14), 253), bytes.fromhex("8000800080000000"))
+        def feedback(mode=2):
+            frame = CanFrame(make_id(2, 127 | (mode << 14), 253), bytes.fromhex("8000800080000000"))
             app.after_idle(lambda: app._handle_can_frame(frame))
 
         def reply(request):
@@ -96,6 +96,7 @@ class DynoNavigationTests(unittest.TestCase):
         first_request = self.io.send.call_args.args[0]
         self.io.send.side_effect = reply
         self.io.enable.side_effect = feedback
+        self.io.set_active_report.side_effect = lambda active: feedback(0) if active else None
         reply(first_request)
         deadline = time.monotonic() + 4
         while panel.session is not None and time.monotonic() < deadline:

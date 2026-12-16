@@ -14,9 +14,13 @@ TORQUE = ("torque", "torque_track")
 TRACKING = ("speed_track", "torque_track", "position_track")
 POSITION = ("position", "position_track")
 PLANNED_POSITION = "dyno_position"
+POSITION_TRAVEL_RAD = 10 * math.tau
 MODES = ("speed", PLANNED_POSITION, "position", "torque", "locked", *TRACKING)
 POSITION_RUN_MODE = 0x40
 POSITION_STATE = 0x7063
+POSITION_TOLERANCE = math.radians(0.01)
+HOLD_STAT_UNIT = math.radians(0.0001)
+FINAL_READ_TIMEOUT = 0.15
 RATIO = 18
 MOTOR_RPM_PER_RAD_S = RATIO * 60 / math.tau
 MIN_IQ = 0.040135
@@ -51,7 +55,45 @@ RMS_TELEMETRY = (0x7044, 0x7045, 0x7046)
 KINDS = {0x7040: "I", 0x7043: "I", 0x7044: "f", 0x7045: "f", 0x7046: "f", 0x7047: "f", 0x7018: "f", 0x7042: "H", 0x7041: "I",
          0x7005: "B", 0x7029: "B", 0x7050: "I", 0x7032: "B", 0x7033: "B",
          0x700A: "f", 0x7006: "f", 0x701A: "f", 0x701B: "f",
-         0x7060: "f", 0x7061: "f", 0x7062: "f", POSITION_STATE: "B", 0x7064: "I"}
+         0x7060: "f", 0x7061: "f", 0x7062: "f", POSITION_STATE: "B", 0x7064: "I", 0x7065: "f"}
+
+
+@dataclass
+class PollStats:
+    requests: int = 0
+    responses: int = 0
+    retries: int = 0
+    recovered: int = 0
+    rejected: int = 0
+    max_wait_ms: int = 0
+    pending_since: float | None = None
+    attempts: int = 0
+
+    def sent(self, now):
+        self.requests += 1
+        if self.pending_since is None:
+            self.pending_since = now
+        else:
+            self.retries += 1
+        self.attempts += 1
+
+    def received(self, now, rejected):
+        if self.pending_since is None:
+            return
+        self.responses += 1
+        self.rejected += int(rejected)
+        self.recovered += int(self.attempts > 1 and not rejected)
+        self.max_wait_ms = max(self.max_wait_ms, round((now - self.pending_since) * 1000))
+        self.pending_since = None
+        self.attempts = 0
+
+    def summary(self, now):
+        waiting = int(self.pending_since is not None)
+        missed = self.requests - self.responses - waiting
+        return dict(requests=self.requests, responses=self.responses, retries=self.retries,
+                    recovered=self.recovered, rejected=self.rejected, max_wait_ms=self.max_wait_ms,
+                    pending_ms=round((now - self.pending_since) * 1000) if waiting else 0,
+                    missed=missed, missed_pct=round(100 * missed / max(1, self.requests), 3))
 
 
 def param_frame(index, node, host, value=None):
@@ -86,6 +128,8 @@ class TestProfile:
         check(self.peak_cap, MIN_IQ, self.motor.current_limit(self.mode) * (1 if locked else math.sqrt(2)), "Iq limit (A peak)")
         bound = (self.motor.max_rpm if self.mode in SPEED else 120 if self.mode in TORQUE
                  else self.peak_cap if locked else POSITION_MAX_RAD)
+        if self.mode == PLANNED_POSITION:
+            bound = POSITION_TRAVEL_RAD
         check(self.target, -bound, bound, "Target A")
         if self.mode in TRACKING:
             check(self.second, -bound, bound, "Target B")
@@ -97,8 +141,8 @@ class TestProfile:
         if self.mode == PLANNED_POSITION:
             if self.motor != FAW:
                 raise ValueError("FAW position firmware required")
-            check(self.position_speed_rad_s, math.radians(1), math.radians(40), "Output speed (1–40 °/s)")
-            check(self.position_acceleration_rad_s2, math.radians(1), math.radians(100), "Output acceleration (1–100 °/s²)")
+            check(self.position_speed_rad_s, math.radians(1), math.radians(1000), "Output speed (rad/s)")
+            check(self.position_acceleration_rad_s2, math.radians(1), math.radians(1000), "Output acceleration (rad/s²)")
         if self.mode in POSITION:
             check(self.kp, 0.0001, 5000, "Kp (Nm/rad)")
             check(self.kd, 0, 100, "Kd (Nm s/rad)")
@@ -135,6 +179,9 @@ class DynoSession:
         self.required_telemetry = (*CONTROL_TELEMETRY, 0x7047)
         self.optional_telemetry = RMS_TELEMETRY
         self.position_state = 0
+        self.final_read_at = None
+        self.final_position = None
+        self.hold_stats = None
         if profile.mode == PLANNED_POSITION:
             self.required_telemetry = (*self.required_telemetry, POSITION_STATE)
         if profile.mode in SPEED:
@@ -153,12 +200,19 @@ class DynoSession:
         self.last_send = None
         self.last_param = {}
         self.poll_sent = {}
-        self.pending_poll = None
+        self.poll_stats = {index: PollStats() for index in (*self.required_telemetry, *self.optional_telemetry)}
         self.last_tx_was_motion = False
         self.phase_rms = {}
         self.waiting = None
         self.setup_read_at = 0.0
         self.setup_read_sent = False
+        self.setup_write = False
+        self.write_retries = 0
+        self.setup_events = []
+        self.idle_at = None
+        self.enable_at = None
+        self.enable_mode = None
+        self.next_probe = 0.0
         self.rejected = None
         self.calibrated = False
         self.checks = deque([(0x7040, profile.motor.protocol_id, False), (0x7043, None, False)])
@@ -185,65 +239,130 @@ class DynoSession:
         self.checks.append((0x7005, mode, True))
         self.deadline = now + 1.5
 
+    def precision_result(self):
+        error = self.final_position - self.profile.target
+        verdict = "precision_unverified"
+        if abs(error) > POSITION_TOLERANCE:
+            verdict = "precision_fail"
+        elif self.hold_stats is not None:
+            verdict = "precision_pass" if self.hold_stats["peak_abs_rad"] <= POSITION_TOLERANCE else "precision_fail"
+        return dict(final_position_rad=self.final_position, final_error_rad=error,
+                    tolerance_rad=POSITION_TOLERANCE, hold_stats=self.hold_stats, verdict=verdict)
+
     def _param(self, index, value=None):
         self.transport.send(param_frame(index, self.node, self.host, value))
 
+    def delayed(self, now, threshold=0.5):
+        return [index for index in self.required_telemetry
+                if now - self.last_param.get(index, self.start_time) > threshold]
+
     def _next_poll(self, now):
-        # One outstanding telemetry request. If a reply was lost, let other
-        # registers take their turn and revisit it on the next polling round.
-        if self.pending_poll is not None and now - self.poll_sent[self.pending_poll] < 0.08:
-            return None
         def age(index):
             return now - self.poll_sent.get(index, -math.inf)
+
+        def due(index):
+            attempts = self.poll_stats[index].attempts
+            interval = 0.1 if attempts == 1 else 0.2
+            return age(index) + 1e-9 >= interval
+
+        urgent = [index for index in self.required_telemetry if due(index) and
+                  (self.poll_stats[index].attempts or index not in self.poll_sent or
+                   now - self.last_param.get(index, self.start_time) >= 0.35)]
+        if urgent:
+            return max(urgent, key=age)
         required = max(self.required_telemetry, key=age)
         optional = max(self.optional_telemetry, key=age)
-        # Give each mandatory register another opportunity halfway through
-        # its 800 ms watchdog. Optional reads can use the remaining slots.
-        # Prioritize missing feedback before the watchdog deadline. Rate-limit
-        # retries so a silent register still leaves slots for healthy ones.
-        overdue = [i for i in self.required_telemetry
-                   if now - self.last_param.get(i, self.start_time) >= 0.4 and age(i) >= 0.14]
-        if overdue:
-            return max(overdue, key=age)
-        if age(required) >= 0.4:
+        if age(required) >= 0.22:
             return required
         if age(optional) >= 0.25:
             return optional
-        if age(required) >= 0.15:
+        if age(required) >= 0.15 and not self.poll_stats[required].attempts:
             return required
         return None
+
+    def _wait_idle(self, now, phase):
+        self.phase = phase
+        self.idle_at = None
+        self.deadline = now + 1.0
+        self.next_probe = now
+        self.send_after = None
+
+    def _probe_idle(self, now):
+        if self.phase == "pre_enable":
+            self.transport.set_active_report(True)
+        else:
+            self.transport.query_status()
+        self.next_probe = now + 0.25
+        self.send_after = now + 0.04
+
+    def _startup_tick(self, now):
+        if self.phase == "enable":
+            if now >= self.deadline:
+                raise RuntimeError("enable_timeout")
+            if now - self.enable_at >= 1.0:
+                if self.enable_mode is None or now - self.last_feedback > 0.6:
+                    raise RuntimeError("enable_no_feedback")
+                if self.enable_mode == MODE_RESET:
+                    raise RuntimeError("enable_idle")
+            if now >= self.next_probe and now - self.last_feedback >= 0.2:
+                self.transport.query_status()
+                self.next_probe = now + 0.25
+            return
+        if self.phase in ("retry_idle", "pre_enable"):
+            if now >= self.deadline:
+                raise RuntimeError("idle_unconfirmed")
+            if self.idle_at is None or now - self.idle_at > 0.25:
+                if now >= self.next_probe:
+                    self._probe_idle(now)
+                return
+            if now < self.send_after:
+                return
+            if self.phase == "retry_idle":
+                self.phase = "setup"
+                self.deadline = now + 1.5
+                self.write_retries += 1
+                self._param(*self.waiting)
+                self.setup_read_at = now + 0.04
+            else:
+                self.phase = "enable"
+                self.enable_at = now
+                self.next_probe = now + 0.2
+                self.deadline = now + 12
+                self.transport.enable()
+            return
+        if now >= self.deadline:
+            if self.waiting and self.waiting[0] == 0x7040:
+                raise RuntimeError("No response to 0x7040")
+            index = f" 0x{self.waiting[0]:04X}" if self.waiting else ""
+            raise RuntimeError(f"Timed out: {self.phase}{index}")
+        if self.waiting is not None:
+            if now >= self.setup_read_at:
+                self.setup_read_sent = True
+                self._param(self.waiting[0])
+                self.setup_read_at = now + 0.25
+            return
+        if not self.checks:
+            self._wait_idle(now, "pre_enable")
+            self._probe_idle(now)
+            return
+        index, expected, self.setup_write = self.checks.popleft()
+        self.waiting = (index, expected)
+        self.write_retries = 0
+        self.deadline = now + 1.5
+        self.setup_read_sent = not self.setup_write
+        if self.setup_write:
+            self.configured = True
+            self._param(index, expected)
+            self.setup_read_at = now + 0.04
+        else:
+            self._param(index)
+            self.setup_read_at = now + 0.25
 
     def tick(self, now):
         if self.transport.node_id != self.node:
             raise RuntimeError("CAN node changed")
         if self.phase != "run":
-            if now >= self.deadline:
-                if self.waiting and self.waiting[0] == 0x7040:
-                    raise RuntimeError("No response to 0x7040")
-                index = f" 0x{self.waiting[0]:04X}" if self.waiting else ""
-                raise RuntimeError(f"Timed out: {self.phase}{index}")
-            if self.phase == "setup" and self.waiting is None:
-                if self.checks:
-                    index, expected, write = self.checks.popleft()
-                    self.waiting = (index, expected)
-                    self.deadline = now + 1.5
-                    self.setup_read_sent = not write
-                    if write:
-                        self.configured = True
-                        self._param(index, expected)
-                        self.setup_read_at = now + 0.04
-                    else:
-                        self._param(index)
-                        self.setup_read_at = now + 0.25
-                else:
-                    self.phase = "enable"
-                    self.deadline = now + 12
-                    self.transport.set_active_report(True)
-                    self.transport.enable()
-            elif self.phase == "setup" and self.waiting and now >= self.setup_read_at:
-                self.setup_read_sent = True
-                self._param(self.waiting[0])
-                self.setup_read_at = now + 0.25
+            self._startup_tick(now)
             return False
         elapsed = now - self.start_time
         if now - self.last_feedback > 0.30:
@@ -252,13 +371,12 @@ class DynoSession:
             raise RuntimeError("Motion command refresh timed out")
         if self.profile.mode in SPEED and now - self.last_param.get(0x7047, self.start_time) > 0.8:
             self.position = None
-        stale = [index for index in self.required_telemetry
-                 if now - self.last_param.get(index, self.start_time) > 0.8]
+        stale = self.delayed(now, 0.8)
         if stale:
             indices = ", ".join(f"0x{index:04X}" for index in stale)
             raise RuntimeError(f"Dynamometer telemetry timed out ({indices})")
         if self.profile.mode == PLANNED_POSITION:
-            complete = self.position_state == 3
+            complete = self.final_position is not None
         elif self.profile.mode == "position":
             if self.target != self.profile.target or self.approach_started is None:
                 self.approach_started = now
@@ -287,7 +405,23 @@ class DynoSession:
             if self.last_send is None or 0x7043 not in self.last_param:
                 raise RuntimeError("Duration elapsed before motion could be confirmed")
             return True
-        poll = self._next_poll(now)
+        if self.profile.mode == PLANNED_POSITION and self.position_state == 3:
+            if self.final_read_at is None:
+                if self.last_send is None or 0x7043 not in self.last_param:
+                    raise RuntimeError("Duration elapsed before motion could be confirmed")
+                pending = self.poll_stats[0x7047].pending_since
+                if pending is None or now - pending >= 0.1:
+                    self._param(0x7047)
+                    self.final_read_at = now
+                    self.poll_sent[0x7047] = now
+                    self.poll_stats[0x7047].sent(now)
+                    self.last_tx_was_motion = False
+                    return False
+            elif now - self.final_read_at >= FINAL_READ_TIMEOUT:
+                raise RuntimeError("final_unconfirmed")
+            poll = None
+        else:
+            poll = self._next_poll(now)
         # Space downlink frames across Tk callbacks. Alternate motion and
         # telemetry, prioritizing motion if servicing the UI took longer.
         motion_age = math.inf if self.last_send is None else now - self.last_send
@@ -298,10 +432,10 @@ class DynoSession:
             self.last_send = now
             self.last_tx_was_motion = True
         elif poll is not None:
-            self.pending_poll = poll
             self.poll_sent[poll] = now
             self.last_tx_was_motion = False
             self._param(poll)
+            self.poll_stats[poll].sent(now)
         return False
 
     def rms(self, now):
@@ -317,8 +451,12 @@ class DynoSession:
             self.last_feedback = now
             if feedback.faults:
                 raise RuntimeError(f"Motor fault 0x{feedback.faults:02X}")
-            if self.phase == "setup" and feedback.mode != MODE_RESET:
+            if self.phase in ("setup", "retry_idle", "pre_enable") and feedback.mode != MODE_RESET:
                 raise RuntimeError("Motor left IDLE during setup")
+            if self.phase in ("retry_idle", "pre_enable") and self.send_after is not None:
+                self.idle_at = now
+            if self.phase == "enable":
+                self.enable_mode = feedback.mode
             if self.phase == "enable" and feedback.mode == MODE_MOTOR:
                 self.phase = "run"
                 self.start_time = now
@@ -330,8 +468,13 @@ class DynoSession:
         if kind != 17:
             return False
         index = int.from_bytes(frame.data[:2], "little")
-        if self.phase == "run" and index == self.pending_poll:
-            self.pending_poll = None
+        if self.phase == "run" and index in self.poll_stats:
+            self.poll_stats[index].received(now, bool(data2 >> 8))
+        if index == 0x7047 and self.final_read_at is not None:
+            if self.final_position is not None:
+                return True
+            if data2 >> 8 or now - self.final_read_at >= FINAL_READ_TIMEOUT:
+                raise RuntimeError("final_unconfirmed")
         if self.phase == "run" and index in RMS_TELEMETRY:
             if data2 >> 8:
                 self.phase_rms.pop(index, None)
@@ -352,11 +495,15 @@ class DynoSession:
         if (data2 >> 8) != 0:
             if waiting and index == 0x7040:
                 raise RuntimeError("Matching dynamometer firmware required (0x7040)")
+            if waiting and index == 0x7065:
+                raise RuntimeError("position_firmware")
             if waiting and index == 0x7060:
                 raise RuntimeError("FAW position firmware required")
             raise RuntimeError(f"Read rejected: 0x{index:04X}")
         value = struct.unpack_from("<" + KINDS[index], frame.data, 4)[0]
         if not math.isfinite(value):
+            if index == 0x7047 and self.final_read_at is not None:
+                raise RuntimeError("final_unconfirmed")
             raise RuntimeError(f"Invalid feedback: 0x{index:04X}")
         if waiting:
             expected = self.waiting[1]
@@ -375,14 +522,29 @@ class DynoSession:
                 self.rejected = value
                 expected = value
             if index == 0x7047 and self.profile.mode == PLANNED_POSITION:
-                if abs(self.profile.target - value) > math.pi / 2:
+                travel = abs(self.profile.target - value)
+                if travel > POSITION_TRAVEL_RAD:
                     raise RuntimeError("position_travel_limit")
+                if travel > math.pi / 2:
+                    self.checks.appendleft((0x7065, POSITION_TRAVEL_RAD, False))
                 expected = value
             # The drive may quantize the configured cap down to a whole ADC count.
             matches = (expected - 0.04014 <= value <= expected + 0.00001 and value > 0
                        if index == 0x7018 else value == expected)
-            if index in (0x7060, 0x7061):
+            if index in (0x7060, 0x7061, 0x7065):
                 matches = math.isclose(value, expected, rel_tol=1e-6)
+                if not matches and index == 0x7065:
+                    raise RuntimeError("position_firmware")
+            if self.setup_write:
+                self.setup_events.append(dict(index=f"0x{index:04X}", expected=expected, actual=value,
+                                              retries=self.write_retries, matched=matches))
+                if not matches and self.write_retries < 3:
+                    self.setup_read_sent = False
+                    self._wait_idle(now, "retry_idle")
+                    return True
+                if not matches:
+                    raise RuntimeError("setup_mismatch")
+                self.setup_write = False
             if not matches:
                 detail = {0x7040: "Matching dynamometer firmware required", 0x7033: "Align rotor before locking",
                           0x7029: "Set output zero in MIT Maintenance", 0x7032: "Calibrate torque first"}.get(index, "Readback mismatch")
@@ -395,10 +557,23 @@ class DynoSession:
                     raise RuntimeError("Firmware rejected a motion command")
             elif index == 0x7047:
                 self.position = value
+                if self.final_read_at is not None:
+                    self.final_position = value
             elif index == POSITION_STATE:
                 if not 0 <= value <= 3:
-                    raise RuntimeError("position_timeout")
+                    raise RuntimeError("precision_incomplete")
+                if self.final_read_at is not None and value != 3:
+                    raise RuntimeError("final_unconfirmed")
                 self.position_state = value
+                if value == 3:
+                    peak_code, mean_code, span = frame.data[5:8]
+                    peak = peak_code - 1
+                    mean = mean_code - 101
+                    self.hold_stats = None
+                    if 0 <= peak <= 100 and abs(mean) <= peak and span <= 2 * peak + 1:
+                        self.hold_stats = dict(peak_abs_rad=peak * HOLD_STAT_UNIT,
+                                               mean_rad=mean * HOLD_STAT_UNIT,
+                                               peak_to_peak_rad=span * HOLD_STAT_UNIT)
             elif index == 0x701B:
                 self.velocity = value * self.profile.motor.ratio * 60 / math.tau
             else:

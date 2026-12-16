@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
+from easymotor.can_units import CanUnits, convert_entry
 from easymotor.protocols.can_motor import (
     MIT_MAX_POSITION_STEP_RAD,
     MitCommand,
@@ -21,8 +22,8 @@ TEXT = {
         "enable": "Enable / align",
         "disable": "STOP / Disable",
         "query": "Query status (Type 2)",
-        "position": "Position (rad)",
-        "velocity": "Velocity (rad/s)",
+        "position": "Output pos (rad)",
+        "velocity": "Output speed (rad/s)",
         "kp": "Kp (Nm/rad)",
         "kd": "Kd (Nm·s/rad)",
         "torque": "Torque FF (Nm)",
@@ -45,8 +46,8 @@ TEXT = {
         "enable": "使能 / 对齐",
         "disable": "停止 / 失能",
         "query": "查询状态（Type 2）",
-        "position": "位置（rad）",
-        "velocity": "速度（rad/s）",
+        "position": "输出轴位置（rad）",
+        "velocity": "输出轴速度（rad/s）",
         "kp": "Kp（Nm/rad）",
         "kd": "Kd（Nm·s/rad）",
         "torque": "前馈力矩（Nm）",
@@ -87,6 +88,7 @@ class MitBenchPanel(ttk.LabelFrame):
         self._language_getter = language_getter
         self._connected_getter = connected_getter
         self._feedback_getter = feedback_getter
+        self.units = CanUnits.ENGINEERING
         self._set_zero = set_zero
         self._read_alignment = read_alignment
         self._save_alignment = save_alignment
@@ -189,10 +191,23 @@ class MitBenchPanel(ttk.LabelFrame):
         language = "zh" if self._language_getter().lower().startswith("zh") else "en"
         return TEXT[language][key]
 
+    def set_units(self, units):
+        if self.units != units:
+            convert_entry(self.position_var, self.units.to_rad, units.from_rad)
+            convert_entry(self.velocity_var, self.units.to_rad_s, units.from_rad_s)
+            self.units = units
+            self.refresh_language()
+            self._render_status(self._feedback_getter())
+
     def refresh_language(self) -> None:
         self.configure(text=self._text("title"))
         for key, label in self.labels.items():
-            label.configure(text=self._text(key))
+            title = self._text(key)
+            if key == "position":
+                title = title.replace("rad", self.units.angle)
+            elif key == "velocity":
+                title = title.replace("rad/s", self.units.speed)
+            label.configure(text=title)
         for key, button in self.buttons.items():
             button.configure(text=self._text(key))
         self.maintenance_check.configure(text=self._text("maintenance"))
@@ -214,8 +229,8 @@ class MitBenchPanel(ttk.LabelFrame):
 
     def _command(self) -> MitCommand:
         command = MitCommand(
-            position_rad=float(self.position_var.get()),
-            velocity_rad_s=float(self.velocity_var.get()),
+            position_rad=self.units.to_rad(float(self.position_var.get())),
+            velocity_rad_s=self.units.to_rad_s(float(self.velocity_var.get())),
             kp=float(self.kp_var.get()),
             kd=float(self.kd_var.get()),
             torque_nm=float(self.torque_var.get()),
@@ -334,8 +349,7 @@ class MitBenchPanel(ttk.LabelFrame):
         live = ""
         if feedback is not None:
             live = (
-                f" | p={feedback.position_rad: .4f} "
-                f"v={feedback.velocity_rad_s: .4f} "
+                f" | {self.units.feedback(feedback)} "
                 f"τ={feedback.torque_nm: .3f}"
             )
         if self.measured_iq is not None:

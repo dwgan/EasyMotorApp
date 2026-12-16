@@ -34,6 +34,7 @@ from easymotor.controllers import WaveformStore
 from easymotor.features.can_parameters import CanParameterPanel
 from easymotor.features.faw_dyno import FawDynoPanel
 from easymotor.features.mit_bench import MitBenchPanel
+from easymotor.can_units import CanUnits
 from easymotor.features.demo import DemoView
 from easymotor.features.update_dialog import UpdateDialog
 from easymotor.i18n import (
@@ -418,6 +419,26 @@ def format_torque_error(error_code: int) -> str:
 
 
 class EasyMotorApp(tk.Tk):
+    can_units = CanUnits.ENGINEERING
+
+    def _unit_choices(self):
+        engineering = "Engineering" if self.language_var.get() == "en" else "工程单位"
+        self.units_combo.configure(values=(engineering + " (°, rpm, rpm/s)", "SI (rad, rad/s, rad/s²)"))
+        self.units_combo.current(int(self.can_units is CanUnits.SI))
+
+    def _change_units(self, event=None):
+        units = CanUnits.SI if self.units_combo.current() == 1 else CanUnits.ENGINEERING
+        self.can_units = units
+        self.faw_dyno.set_units(units)
+        self.mit_bench_panel.set_units(units)
+        self.can_parameter_panel.set_units(units)
+        self._render_can_feedback()
+        if event is not None:
+            try:
+                units.save()
+            except OSError as exc:
+                self._append_log("error", f"Could not save CAN units: {exc}\n")
+
     def __init__(self) -> None:
         configure_windows_app_id()
         super().__init__()
@@ -782,7 +803,13 @@ class EasyMotorApp(tk.Tk):
         )
         self.advanced_can_detect_button.grid(row=0, column=4, padx=(8, 0))
         status_line = ttk.Frame(can_connection)
-        status_line.grid(row=1, column=0, columnspan=2, sticky="w")
+        status_line.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.can_units = CanUnits.load()
+        self.units_combo = ttk.Combobox(status_line, state="readonly", width=29)
+        self.units_combo.pack(side=tk.RIGHT)
+        self.units_combo.bind("<<ComboboxSelected>>", self._change_units)
+        ttk.Label(status_line, text="显示单位").pack(side=tk.RIGHT, padx=6)
+        self._unit_choices()
         ttk.Label(status_line, textvariable=self.connection_var).pack(side=tk.LEFT)
         ttk.Label(status_line, textvariable=self.can_device_var).pack(side=tk.LEFT, padx=8)
         ttk.Label(can_options, text="新 CAN ID").grid(
@@ -1035,6 +1062,7 @@ class EasyMotorApp(tk.Tk):
             value_callback=self._on_parameter_value,
         )
         self.can_parameter_panel.pack(fill=tk.X)
+        self._change_units()
 
         log_frame = ttk.LabelFrame(
             self.engineer_log_tab, text="收发日志", padding=6
@@ -1106,6 +1134,8 @@ class EasyMotorApp(tk.Tk):
             self.can_tools.tab(self.can_standard, text=FAW_DYNO_TEXT["tab_standard"][int(english)])
             self.can_tools.tab(self.faw_dyno, text=FAW_DYNO_TEXT["tab_dyno"][int(english)])
             self.faw_dyno.refresh_language()
+            self._unit_choices()
+            self.mit_bench_panel.refresh_language()
             self.can_tools.tab(self.firmware_panel, text=self.firmware_panel.text("tab"))
             self.firmware_panel.refresh_language()
             self.firmware_panel.refresh_state()
@@ -2522,7 +2552,7 @@ class EasyMotorApp(tk.Tk):
                     return
             self.state_var.set(
                 f"CAN mode={feedback.mode} faults=0x{feedback.faults:02X} "
-                f"pos={feedback.position_rad:.4f} rad vel={feedback.velocity_rad_s:.4f} rad/s"
+                f"{self.can_units.feedback(feedback)}"
             )
             self._render_can_feedback()
             if feedback.faults and motor_was_active and not self.stop_pending:
@@ -4339,6 +4369,8 @@ class EasyMotorApp(tk.Tk):
         if self._dyno_active():
             if self.faw_dyno.session.configured:
                 self.demo_speed_mode_selected = True
+            if self.faw_dyno.session.phase in ("pre_enable", "enable"):
+                self.can_active_report_enabled = True
             self.faw_dyno.cancel()
         if self.__dict__.get("encoder_debug_active", False):
             self._stop_encoder_debug()
@@ -4806,9 +4838,11 @@ class EasyMotorApp(tk.Tk):
         if feedback is None:
             return
 
+        label = FAW_DYNO_TEXT["protocol_position"][int(self.language_var.get() == "en")]
+        motion = self.can_units.feedback(feedback).replace("pos=", label + "=")
         self.can_feedback_var.set(
             f"CAN Type 2: mode={feedback.mode} faults=0x{feedback.faults:02X} "
-            f"pos={feedback.position_rad: .4f} rad vel={feedback.velocity_rad_s: .4f} rad/s "
+            f"{motion} "
             f"torque={feedback.torque_nm: .4f} Nm"
         )
 

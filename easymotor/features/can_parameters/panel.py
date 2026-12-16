@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import datetime
 from tkinter import filedialog, messagebox as tk_messagebox, ttk
 
+from easymotor.can_units import CanUnits
 from easymotor.i18n import LocalizedMessageBox, LocalizedStringVar, localize_legacy
 from easymotor.protocols.can_motor import (
     CanFrame,
@@ -31,6 +32,20 @@ messagebox = LocalizedMessageBox(tk_messagebox)
 class CanParameterPanel(ttk.Frame):
     """Safe parameter UI using the already connected motion CAN transport."""
 
+    units = CanUnits.ENGINEERING
+    last_read = None
+
+    def set_units(self, units):
+        self.units = units
+        if self.last_read:
+            index, value = self.last_read
+            shown = self._shown(index, value)
+            self.last_value_var.set(f"当前值：0x{index:04X} {PARAMETER_BY_INDEX[index].name} = {shown}")
+
+    def _shown(self, index, value):
+        number, unit = self.units.parameter(index, value)
+        text = f"{number:.7g}" if isinstance(number, float) else str(number)
+        return f"{text} {unit}".rstrip()
     def __init__(
         self,
         master: tk.Misc,
@@ -456,7 +471,8 @@ class CanParameterPanel(ttk.Frame):
         if value_callback is not None:
             value_callback(index, value)
         parameter = PARAMETER_BY_INDEX[index]
-        shown = f"{value:.7g}" if isinstance(value, float) else str(value)
+        self.last_read = (index, value)
+        shown = self._shown(index, value)
         if self.long_run.accept_response(
             index,
             value,
@@ -594,7 +610,7 @@ class CanParameterPanel(ttk.Frame):
                 writer = csv.writer(stream)
                 writer.writerow(("summary", self._long_run_summary()))
                 writer.writerow(
-                    ("sent_at", "finished_at", "index", "name", "result", "value", "latency_ms", "detail")
+                    ("sent_at", "finished_at", "index", "name", "result", "value", "unit", "latency_ms", "detail")
                 )
                 for record in self.long_run.records:
                     writer.writerow(
@@ -604,7 +620,7 @@ class CanParameterPanel(ttk.Frame):
                             f"0x{record.index:04X}",
                             record.name,
                             record.result,
-                            record.value,
+                            *(self.units.parameter(record.index, record.value) if record.value is not None else (None, "")),
                             record.latency_ms,
                             record.detail,
                         )
