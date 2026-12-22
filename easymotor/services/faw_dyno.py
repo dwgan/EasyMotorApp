@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import math
 import struct
 
+from easymotor.services.speed_trace import PI_READS, SpeedTrace
+
 from easymotor.protocols.can_motor import (
     CanFrame, MitCommand, MODE_MOTOR, MODE_RESET, POSITION_MAX_RAD,
     build_mit_control, make_id, parse_feedback, split_id,
@@ -27,6 +29,11 @@ MIN_IQ = 0.040135
 MAX_PHASE_RMS = 22.0  # Phase RMS; firmware rounds the equivalent peak down to 775 counts.
 MAX_LOCKED_IQ = 22.0  # A stationary phase can carry the full Iq.
 MAX_IQ = MAX_PHASE_RMS * math.sqrt(2)
+FAW_SHORT_LIMIT = 50.0
+HOLD_MODES = ("position", PLANNED_POSITION)
+
+
+
 @dataclass(frozen=True)
 class DynoMotor:
     name: str
@@ -52,10 +59,14 @@ DYNO_MOTORS = (FAW, RS04)
 
 CONTROL_TELEMETRY = (0x7043, 0x701A, 0x701B)
 RMS_TELEMETRY = (0x7044, 0x7045, 0x7046)
+BOARD_TEMPERATURE = 0x3005
 KINDS = {0x7040: "I", 0x7043: "I", 0x7044: "f", 0x7045: "f", 0x7046: "f", 0x7047: "f", 0x7018: "f", 0x7042: "H", 0x7041: "I",
          0x7005: "B", 0x7029: "B", 0x7050: "I", 0x7032: "B", 0x7033: "B",
          0x700A: "f", 0x7006: "f", 0x701A: "f", 0x701B: "f",
-         0x7060: "f", 0x7061: "f", 0x7062: "f", POSITION_STATE: "B", 0x7064: "I", 0x7065: "f"}
+         0x7060: "f", 0x7061: "f", 0x7062: "f", POSITION_STATE: "B", 0x7064: "I", 0x7065: "f",
+         BOARD_TEMPERATURE: "h", 0x7080: "I", 0x7081: "f", 0x7082: "I", 0x7083: "f",
+         0x7084: "I", 0x7085: "I", 0x7086: "I", 0x7087: "h", 0x7088: "h",
+         0x7089: "h", 0x708A: "f", 0x708B: "f", 0x708C: "I", **dict.fromkeys(PI_READS, "I")}
 
 
 @dataclass
@@ -116,6 +127,12 @@ class TestProfile:
     motor: DynoMotor = FAW
     position_speed_rad_s: float = math.radians(5)
     position_acceleration_rad_s2: float = math.radians(10)
+    high_current: bool = False
+
+    @property
+    def window_ms(self):
+        # Both position holds must finish *including travel* in the window.
+        return 5000 if self.mode in HOLD_MODES else round(self.duration * 1000)
 
     def validate(self):
         if self.mode not in MODES:
@@ -124,8 +141,21 @@ class TestProfile:
             if not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f"{label}: {low:g} … {high:g}")
         locked = self.mode == "locked"
-        check(self.duration, 0.05, 5 if locked else 3600, "Duration (s)")
-        check(self.peak_cap, MIN_IQ, self.motor.current_limit(self.mode) * (1 if locked else math.sqrt(2)), "Iq limit (A peak)")
+        multiplier = 1 if locked else math.sqrt(2)
+        normal_limit = self.motor.current_limit(self.mode) * multiplier
+        if self.high_current:
+            if self.motor != FAW or self.mode == "speed":
+                raise ValueError("high_firmware")
+            if not normal_limit < self.peak_cap <= FAW_SHORT_LIMIT * multiplier:
+                raise ValueError("high_limit_range")
+            if self.mode in HOLD_MODES:
+                if not 0.05 <= self.duration < 5 or round(self.duration * 1000) >= 5000:
+                    raise ValueError("high_hold_range")
+            elif not 1 <= self.duration <= 5:
+                raise ValueError("overload_duration_range")
+        else:
+            check(self.duration, 0.05, 5 if locked else 3600, "Duration (s)")
+            check(self.peak_cap, MIN_IQ, normal_limit, "Iq limit (A peak)")
         bound = (self.motor.max_rpm if self.mode in SPEED else 120 if self.mode in TORQUE
                  else self.peak_cap if locked else POSITION_MAX_RAD)
         if self.mode == PLANNED_POSITION:
@@ -146,6 +176,24 @@ class TestProfile:
         if self.mode in POSITION:
             check(self.kp, 0.0001, 5000, "Kp (Nm/rad)")
             check(self.kd, 0, 100, "Kd (Nm s/rad)")
+
+    def planned_move_ms(self, start_rad):
+        # Match the firmware triangular/trapezoidal planner in output-axis SI.
+        # CAN parameters and the drive calculations are single precision.
+        def f32(value):
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+
+        travel = abs(f32(f32(self.target) - start_rad))
+        speed = f32(self.position_speed_rad_s)
+        acceleration = f32(self.position_acceleration_rad_s2)
+        ramp = f32(speed / acceleration)
+        distance = f32(speed * ramp)
+        cruise = 0.0
+        if travel < distance:
+            ramp = f32(math.sqrt(f32(travel / acceleration)))
+        else:
+            cruise = f32(f32(travel - distance) / speed)
+        return math.ceil(f32(1000 * f32(2 * ramp + cruise)))
 
     def setpoint(self, elapsed):
         if self.mode not in TRACKING:
@@ -187,6 +235,8 @@ class DynoSession:
         if profile.mode in SPEED:
             self.required_telemetry = CONTROL_TELEMETRY
             self.optional_telemetry = (*RMS_TELEMETRY, 0x7047)
+        self.optional_telemetry = (*self.optional_telemetry, BOARD_TEMPERATURE)
+        self.board_c = None
         self.phase = "setup"
         self.configured = False
         self.start_time = None
@@ -216,6 +266,19 @@ class DynoSession:
         self.rejected = None
         self.calibrated = False
         self.checks = deque([(0x7040, profile.motor.protocol_id, False), (0x7043, None, False)])
+        self._setup_checks(profile)
+        self.speed_trace = SpeedTrace() if profile.motor == FAW and profile.mode in SPEED else None
+        if self.speed_trace is not None:
+            self.poll_stats.update({i: PollStats() for i in PI_READS})
+        self.deadline = now + 1.5
+
+    def _setup_checks(self, profile):
+        # A direct DynoSession must never send high limits to legacy 0x7018.
+        if profile.high_current:
+            raise ValueError("high_firmware")
+        self._motion_checks(profile)
+
+    def _motion_checks(self, profile, run_mode=None):
         if profile.mode in POSITION or profile.mode == PLANNED_POSITION:
             self.checks.append((0x7029, 1, False))
         if profile.mode == PLANNED_POSITION:
@@ -226,9 +289,10 @@ class DynoSession:
                 (0x7047, None, False),
             ))
         self.checks.append((0x7032, 1 if profile.mode in TORQUE and profile.motor != RS04 else None, False))
-        if profile.mode == "locked":
-            self.checks.append((0x7033, 1, False))
-        self.checks.append((0x7018, profile.peak_cap, True))
+        if run_mode is None:
+            if profile.mode == "locked":
+                self.checks.append((0x7033, 1, False))
+            self.checks.append((0x7018, profile.peak_cap, True))
         if profile.mode in SPEED:
             self.checks.append((0x7042, int(profile.acceleration), True))
         if profile.mode == "locked":
@@ -236,8 +300,12 @@ class DynoSession:
         mode = 2 if profile.mode in SPEED else 3 if profile.mode == "locked" else 0
         if profile.mode == PLANNED_POSITION:
             mode = POSITION_RUN_MODE
-        self.checks.append((0x7005, mode, True))
-        self.deadline = now + 1.5
+        self.checks.append((0x7005, mode if run_mode is None else run_mode, True))
+
+    def board_temperature(self, now):
+        if now - self.last_param.get(BOARD_TEMPERATURE, -math.inf) <= 1.0:
+            return self.board_c
+        return None
 
     def precision_result(self):
         error = self.final_position - self.profile.target
@@ -255,6 +323,22 @@ class DynoSession:
     def delayed(self, now, threshold=0.5):
         return [index for index in self.required_telemetry
                 if now - self.last_param.get(index, self.start_time) > threshold]
+
+    def _optional_poll(self, now, fallback=None):
+        # Never displace safety checks. Bound the share of optional reads
+        # used for diagnostics even on a slow adapter.
+        if self.speed_trace is not None and (fallback is None or
+                now - self.poll_sent.get(fallback, -math.inf) < 0.45 or
+                now - self.speed_trace.last_sent >= 0.65):
+            return self.speed_trace.due(now) or fallback
+        return fallback
+
+    def _send_poll(self, index, now):
+        self.poll_sent[index] = now
+        self.poll_stats[index].sent(now)
+        if index in PI_READS:
+            self.speed_trace.sent(now)
+        self._param(index)
 
     def _next_poll(self, now):
         def age(index):
@@ -275,10 +359,10 @@ class DynoSession:
         if age(required) >= 0.22:
             return required
         if age(optional) >= 0.25:
-            return optional
+            return self._optional_poll(now, optional)
         if age(required) >= 0.15 and not self.poll_stats[required].attempts:
             return required
-        return None
+        return self._optional_poll(now)
 
     def _wait_idle(self, now, phase):
         self.phase = phase
@@ -365,6 +449,9 @@ class DynoSession:
             self._startup_tick(now)
             return False
         elapsed = now - self.start_time
+        if self.profile.high_current:
+            # The first real motion frame, not entry into RUN, starts the drive timer.
+            elapsed = now - self.load_at if self.load_at is not None else 0
         if now - self.last_feedback > 0.30:
             raise RuntimeError("Type 2 motor feedback timed out")
         if self.last_send is not None and now - self.last_send > 0.18:
@@ -397,7 +484,9 @@ class DynoSession:
                     self.hold_started = now
             complete = self.hold_started is not None and min(stamps) - self.hold_started >= self.profile.duration
         else:
-            complete = elapsed >= self.profile.duration
+            # A short motion window ends only on the drive's DONE response.
+            # RUN may precede the first motion frame by one or more UI ticks.
+            complete = not self.profile.high_current and elapsed >= self.profile.duration
         if complete:
             # A delayed GUI tick can skip a short trial entirely. A matching
             # post-command reject-counter response confirms that the node
@@ -425,18 +514,20 @@ class DynoSession:
         # Space downlink frames across Tk callbacks. Alternate motion and
         # telemetry, prioritizing motion if servicing the UI took longer.
         motion_age = math.inf if self.last_send is None else now - self.last_send
-        if motion_age >= 0.035 and (motion_age >= 0.10 or poll is None or not self.last_tx_was_motion):
+        if motion_age >= 0.035 and (motion_age >= 0.10 or poll is None or poll in PI_READS
+                                     or not self.last_tx_was_motion):
             self.target = self.profile.setpoint(elapsed)
             self.transport.send(self.profile.motion_frame(
                 self.target, self.node, self.host))
             self.last_send = now
             self.last_tx_was_motion = True
         elif poll is not None:
-            self.poll_sent[poll] = now
             self.last_tx_was_motion = False
-            self._param(poll)
-            self.poll_stats[poll].sent(now)
+            self._send_poll(poll, now)
         return False
+
+    def _requires_standstill(self):
+        return self.profile.mode in TORQUE
 
     def rms(self, now):
         return tuple(self.phase_rms.get(i) if now - self.last_param.get(i, -1e9) <= 0.75 else None
@@ -455,7 +546,7 @@ class DynoSession:
                 raise RuntimeError("Motor left IDLE during setup")
             if self.phase in ("retry_idle", "pre_enable") and self.send_after is not None:
                 if (self.phase == "pre_enable" and self.profile.motor == FAW
-                        and self.profile.mode in TORQUE and abs(feedback.velocity_rad_s) > 0.05):
+                        and self._requires_standstill() and abs(feedback.velocity_rad_s) > 0.05):
                     raise RuntimeError("shaft_moving")
                 self.idle_at = now
             if self.phase == "enable":
@@ -472,12 +563,22 @@ class DynoSession:
             return False
         index = int.from_bytes(frame.data[:2], "little")
         if self.phase == "run" and index in self.poll_stats:
+            if index in PI_READS:
+                accepted = self.speed_trace.receive(index, frame.data, data2 >> 8, now, self.start_time)
+                if accepted:
+                    self.poll_stats[index].received(now, bool(data2 >> 8))
+                return accepted
             self.poll_stats[index].received(now, bool(data2 >> 8))
         if index == 0x7047 and self.final_read_at is not None:
             if self.final_position is not None:
                 return True
             if data2 >> 8 or now - self.final_read_at >= FINAL_READ_TIMEOUT:
                 raise RuntimeError("final_unconfirmed")
+        if self.phase == "run" and index == BOARD_TEMPERATURE:
+            raw = struct.unpack_from("<h", frame.data, 4)[0]
+            self.board_c = None if data2 >> 8 or raw == -32768 else raw / 10
+            self.last_param[index] = now
+            return True
         if self.phase == "run" and index in RMS_TELEMETRY:
             if data2 >> 8:
                 self.phase_rms.pop(index, None)
@@ -528,12 +629,19 @@ class DynoSession:
                 travel = abs(self.profile.target - value)
                 if travel > POSITION_TRAVEL_RAD:
                     raise RuntimeError("position_travel_limit")
+                if self.profile.high_current:
+                    move_ms = self.profile.planned_move_ms(value)
+                    hold_ms = round(self.profile.duration * 1000)
+                    if move_ms + 500 + hold_ms >= self.profile.window_ms:
+                        raise RuntimeError("high_plan_time")
                 if travel > math.pi / 2:
                     self.checks.appendleft((0x7065, POSITION_TRAVEL_RAD, False))
                 expected = value
             # The drive may quantize the configured cap down to a whole ADC count.
             matches = (expected - 0.04014 <= value <= expected + 0.00001 and value > 0
                        if index == 0x7018 else value == expected)
+            if index in (0x7081, 0x7083):
+                matches = value == struct.unpack("<f", struct.pack("<f", expected))[0]
             if index in (0x7060, 0x7061, 0x7065):
                 matches = math.isclose(value, expected, rel_tol=1e-6)
                 if not matches and index == 0x7065:

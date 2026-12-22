@@ -20,12 +20,23 @@ from easymotor.i18n import FAW_DYNO_TEXT as LABELS
 from easymotor.protocols.can_motor import format_frame, split_id
 from easymotor.version import __version__
 from easymotor.services.faw_dyno import (
-    DynoSession, DYNO_MOTORS, FAW, MIN_IQ, MODES, PLANNED_POSITION, POSITION, SPEED, TORQUE, TRACKING, TestProfile,
+    DynoSession, DYNO_MOTORS, FAW, FAW_SHORT_LIMIT, HOLD_MODES, MIN_IQ, MODES,
+    PLANNED_POSITION, POSITION, SPEED, TORQUE, TRACKING, TestProfile,
+)
+
+from easymotor.services.faw_overload import (
+    HIGH_MODES, ID_PEAK, IQ_COMMAND, OVERLOAD, STATUS, TEMPERATURES, OverloadProfile,
+    OverloadSession, SpeedOverloadProfile, decode_status,
 )
 
 CSV_HEADER = ("elapsed_s", "mode", "target_in_mode_units", "motor_rpm",
               "measured_iq_peak_A", "estimated_output_Nm", "inferred_output_rad",
-              "phase_u_rms_A", "phase_v_rms_A", "phase_w_rms_A")
+              "phase_u_rms_A", "phase_v_rms_A", "phase_w_rms_A", "board_ntc_max_C")
+PULSE_CSV = ("pulse_elapsed_ms", "pulse_state", "inhibit_bits", "measured_id_peak_A", "command_iq_peak_A",
+             "ntc_1_C", "ntc_2_C", "ntc_3_C")
+PI_CSV = ("pi_capture_request_s", "pi_sequence", "pi_motor_error_rpm",
+          "pi_p_peak_A", "pi_i_peak_A", "pi_ff_peak_A", "pi_command_iq_peak_A",
+          "pi_saturated", "pi_integrator_held")
 
 
 def _now():
@@ -120,29 +131,47 @@ class FawDynoPanel(ttk.Frame):
             self.fields[key] = tk.StringVar(value=default)
             self.entries[key] = ttk.Entry(self, textvariable=self.fields[key], width=18)
             self.entries[key].grid(row=row, column=col+1, sticky="ew")
+        self.fields["overload_speed"] = tk.StringVar(value="0")
+        self.entries["overload_speed"] = ttk.Entry(self, textvariable=self.fields["overload_speed"], width=18)
+        self.entries["overload_speed"].grid(row=3, column=1, sticky="ew")
+        self.labels["overload_speed"] = ttk.Label(self)
+        self.labels["overload_speed"].grid(row=3, column=0, padx=(0, 8), pady=4, sticky="w")
+        self.confirmed = tk.BooleanVar(value=False)
+        self.confirm = ttk.Checkbutton(self, variable=self.confirmed, command=self._enabled_state)
+        self.confirm.grid(row=7, column=0, columnspan=4, sticky="w")
+        self.preview = ttk.Label(self, foreground="#996000", wraplength=740)
+        self.preview.grid(row=8, column=0, columnspan=4, sticky="w")
         self.apply_speed_button = ttk.Button(self, command=self.apply_speed)
         self.apply_speed_button.grid(row=2, column=2, columnspan=2, sticky="w", padx=20)
         buttons = ttk.Frame(self)
-        buttons.grid(row=7, column=0, columnspan=4, sticky="w", pady=8)
+        buttons.grid(row=9, column=0, columnspan=4, sticky="w", pady=8)
         self.buttons = {}
         for i, (key, fn) in enumerate((("start", self.start), ("stop", self.stop_motor),
                                       ("export", self.export), ("diagnostics", self.export_diagnostics),
                                       ("max_cap", self.use_max_cap))):
             self.buttons[key] = ttk.Button(buttons, command=fn)
             self.buttons[key].grid(row=0, column=i, padx=(0, 8))
+        self.buttons["load_once"] = ttk.Button(buttons, command=self._load_once)
+        self.buttons["load_once"].grid(row=0, column=5, padx=(0, 8))
         self.status_label = ttk.Label(self, textvariable=self.status, wraplength=660)
-        self.status_label.grid(row=8, column=0, columnspan=4, sticky="w")
+        self.status_label.grid(row=10, column=0, columnspan=4, sticky="w")
         self._diag_pending = None
         self.on_sample = None
         self.timing = tk.StringVar()
         ttk.Label(self, textvariable=self.timing, wraplength=780).grid(
-            row=13, column=0, columnspan=4, sticky="w")
+            row=15, column=0, columnspan=4, sticky="w")
+        self.pi_text = tk.StringVar()
+        self.last_pi_row = None
+        self.pi_label = ttk.Label(self, textvariable=self.pi_text, wraplength=780)
+        self.pi_label.grid(row=16, column=0, columnspan=4, sticky="w")
         self.quality = tk.StringVar()
-        ttk.Label(self, textvariable=self.quality).grid(row=12, column=0, columnspan=4, sticky="w")
+        ttk.Label(self, textvariable=self.quality).grid(row=14, column=0, columnspan=4, sticky="w")
         self.value_label = ttk.Label(self)
-        self.value_label.grid(row=9, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Label(self, textvariable=self.values).grid(row=10, column=0, columnspan=4, sticky="w")
-        ttk.Label(self, textvariable=self.rms_text).grid(row=11, column=0, columnspan=4, sticky="w")
+        self.value_label.grid(row=11, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Label(self, textvariable=self.values).grid(row=12, column=0, columnspan=4, sticky="w")
+        ttk.Label(self, textvariable=self.rms_text).grid(row=13, column=0, columnspan=4, sticky="w")
+        for key, field in self.fields.items():
+            field.trace_add("write", self._cap_changed if key == "cap" else self._pulse_preview)
         self.refresh_language()
 
     def _t(self, key):
@@ -153,7 +182,7 @@ class FawDynoPanel(ttk.Frame):
     def set_units(self, units):
         if self.units == units:
             return
-        for key in ("position_speed", "position_acceleration"):
+        for key in ("position_speed", "position_acceleration", "overload_speed"):
             convert_entry(self.fields[key], self.units.to_rpm, units.from_rpm)
         convert_entry(self.fields["acceleration"], self._speed_ramp, units.from_rpm)
         for key in ("target", "second"):
@@ -173,7 +202,7 @@ class FawDynoPanel(ttk.Frame):
                 return self.units.to_rad(value)
             if self.mode not in SPEED:
                 return value
-        elif key not in ("acceleration", "position_speed", "position_acceleration"):
+        elif key not in ("acceleration", "position_speed", "position_acceleration", "overload_speed"):
             return value
         return self._speed_ramp(value) if key == "acceleration" else self.units.to_rpm(value)
 
@@ -189,6 +218,8 @@ class FawDynoPanel(ttk.Frame):
             return self.units.speed
         if mode in TORQUE:
             return "N·m"
+        if mode == OVERLOAD:
+            return "Arms"
         return "A" if mode == "locked" else self.units.angle
 
     def _converted(self, row):
@@ -216,8 +247,23 @@ class FawDynoPanel(ttk.Frame):
         header[2] = "target_" + self._target_unit(mode).replace("°", "deg").replace("/", "_").replace("·", "")
         header[3] = "motor_rpm" if self.units is CanUnits.ENGINEERING else "motor_rad_s"
         header[6] = "output_deg" if self.units is CanUnits.ENGINEERING else "output_rad"
+        extra = len(rows[0]) - len(CSV_HEADER) if rows else 0
+        if mode == OVERLOAD or extra in (len(PULSE_CSV), len(PULSE_CSV) + len(PI_CSV)) or (
+                not rows and (self.report or {}).get("high_current")):
+            header.extend(PULSE_CSV)
+        speed_data = mode in SPEED and rows and len(rows[0]) == len(header) + len(PI_CSV)
+        if speed_data:
+            header.extend(PI_CSV)
+            if self.units is CanUnits.SI:
+                header[header.index("pi_motor_error_rpm")] = "pi_motor_error_rad_s"
         writer.writerow(header)
-        writer.writerows(self._converted(row) for row in rows)
+        for row in rows:
+            values = list(self._converted(row))
+            if speed_data:
+                error = len(values) - len(PI_CSV) + PI_CSV.index("pi_motor_error_rpm")
+                if values[error] is not None:
+                    values[error] = self.units.from_rpm(values[error])
+            writer.writerow(values)
 
     def _status_text(self, key):
         if key in ("setup_mismatch", "retry_idle"):
@@ -241,7 +287,7 @@ class FawDynoPanel(ttk.Frame):
             return result + "\n" + self._t("precision_stats").format(
                 peak=f"{peak:.{digits}f}", mean=f"{mean:+.{digits}f}",
                 span=f"{span:.{digits}f}", unit=self.units.angle)
-        return self._t(key).format(limit=self.motor.current_limit(self.mode)) if key in LABELS else key
+        return self._t(key).format(limit=self._max_cap()) if key in LABELS else key
 
     def _report(self, key, kind, detail=""):
         self.status_key = key
@@ -251,9 +297,85 @@ class FawDynoPanel(ttk.Frame):
             self.operation_log(kind, f"{self.motor.name}: {message}{detail}\n")
 
     def _available_modes(self):
-        return MODES if self.motor == FAW else tuple(mode for mode in MODES if mode != PLANNED_POSITION)
+        return (*MODES, OVERLOAD) if self.motor == FAW else tuple(mode for mode in MODES if mode != PLANNED_POSITION)
+
+    def _max_cap(self):
+        return FAW_SHORT_LIMIT if self.motor == FAW else self.motor.current_limit(self.mode)
+
+    def _high_limit(self):
+        if self.motor != FAW or self.mode == OVERLOAD:
+            return False
+        try:
+            return self.motor.current_limit(self.mode) < float(self.fields["cap"].get()) <= FAW_SHORT_LIMIT
+        except ValueError:
+            return False
+
+    def _cap_changed(self, *args):
+        if self.session is None:
+            self.confirmed.set(False)
+            self.refresh_language()
+
+    def _pulse_preview(self, *args):
+        high = self._high_limit()
+        if self.mode != OVERLOAD and not high:
+            return
+        if args and self.session is None:
+            self.confirmed.set(False)
+            self.buttons["start"].configure(state="disabled")
+        if high:
+            try:
+                cap = self._input("cap")
+                duration = self._input("duration")
+                if not cap <= FAW_SHORT_LIMIT:
+                    message = self._t("high_limit_range")
+                elif self.mode in HOLD_MODES and not 0.05 <= duration < 4.9995:
+                    message = self._t("high_hold_range")
+                elif self.mode not in HOLD_MODES and not 1 <= duration <= 5:
+                    message = self._t("overload_duration_range")
+                elif self.mode == "speed":
+                    speed = self._high_speed_target()
+                    output = self.units.from_rpm(speed / FAW.ratio)
+                    message = self._t("high_speed_preview").format(
+                        output=output, unit=self.units.speed, peak=cap * math.sqrt(2))
+                elif self.mode == "locked":
+                    message = self._t("high_locked_preview").format(peak=cap)
+                else:
+                    message = self._t("high_preview").format(peak=cap * math.sqrt(2))
+            except (ValueError, OverflowError):
+                message = "—"
+            self.preview.configure(text=message)
+            return
+        try:
+            output = self.units.from_rpm(self._input("overload_speed") / FAW.ratio)
+            peak = self._input("target") * math.sqrt(2)
+            if not math.isfinite(peak) or not math.isfinite(output):
+                raise ValueError
+        except ValueError:
+            self.preview.configure(text="—")
+            return
+        self.preview.configure(text=self._t("overload_preview").format(output=output, unit=self.units.speed, peak=peak))
+
+    def _load_once(self):
+        session = self.session
+        if not isinstance(session, OverloadSession):
+            return
+        self.buttons["load_once"].configure(state="disabled")
+        try:
+            if session.load_once(time.monotonic()):
+                self.report["pulse_requested_at"] = _now()
+                self._report("overload_sent", "event")
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.finish(str(exc))
+
+    def _high_speed_target(self):
+        rpm = self._input("target")
+        if self.units is CanUnits.SI and 100 <= abs(rpm) <= FAW.max_rpm:
+            return round(rpm)
+        return rpm
 
     def _remember_settings(self):
+        if self.mode == OVERLOAD or self._high_limit():
+            return
         self._settings[self.motor.name, self.mode] = (self.fields["cap"].get(), self.fields["duration"].get())
 
     def _select_motor(self, event=None):
@@ -266,14 +388,24 @@ class FawDynoPanel(ttk.Frame):
         self._select_mode(restore=True)
 
     def use_max_cap(self):
-        if self.session is None:
-            cap = self.motor.current_limit(self.mode)
+        if self.session is None and self.mode != OVERLOAD:
+            cap = self._max_cap()
             self.fields["cap"].set(f"{cap:g}")
 
     def _select_mode(self, event=None, restore=False):
         if not restore:
             self._remember_settings()
         self.mode = self._available_modes()[self.combo.current()]
+        if self.report and self.mode != self.report["mode"] and OVERLOAD in (self.mode, self.report["mode"]):
+            # Do not present the previous mode's data under different units.
+            self.rows = []
+            self.values.set("—")
+            self.rms_text.set("U / V / W RMS    —")
+            self.status_key = "empty"
+            self.status_label.configure(foreground="")
+            self.quality.set("")
+        self.confirmed.set(False)
+        self.fields["overload_speed"].set("0")
         saved_cap, duration = self._settings.get((self.motor.name, self.mode),
                                                  ("1", "2" if self.mode == PLANNED_POSITION else "1"))
         self.fields["cap"].set(saved_cap)
@@ -301,51 +433,92 @@ class FawDynoPanel(ttk.Frame):
                 else "iq_axis" if mode == "locked" else "pos_deg_axis" if self.units is CanUnits.ENGINEERING else "pos_axis")
         hint = ("speed_help" if mode in SPEED else "torque_help" if mode in TORQUE
                 else "lock_help" if mode == "locked" else "planned_position_help" if mode == PLANNED_POSITION else "pos_help")
-        self.hint.set(self._t(hint).format(ratio=self.motor.ratio, limit=self.motor.locked_peak) + "\n" + self._t("phase_trip_note"))
+        pulse = mode == OVERLOAD
+        high = self._high_limit()
+        speed_window = high and mode == "speed"
+        if pulse:
+            explanation = self._t("overload_help")
+        elif speed_window:
+            explanation = self._t("high_speed_help")
+        elif high:
+            explanation = self._t(hint).format(ratio=self.motor.ratio, limit=FAW_SHORT_LIMIT)
+            budget_hint = ("high_plan_help" if mode == PLANNED_POSITION else
+                           "high_hold_help" if mode == "position" else "high_motion_help")
+            explanation += "\n" + self._t(budget_hint)
+        else:
+            explanation = self._t(hint).format(ratio=self.motor.ratio, limit=self._max_cap())
+            explanation += "\n" + self._t("high_available" if self.motor == FAW else "phase_trip_note")
+        self.hint.set(explanation)
+        self.confirm.configure(text=self._t("high_confirm" if high else "overload_confirm"))
+        for widget in (self.preview, self.confirm):
+            widget.grid() if pulse or high else widget.grid_remove()
+        self.buttons["load_once"].grid() if pulse or speed_window else self.buttons["load_once"].grid_remove()
+        self.buttons["max_cap"].grid_remove() if pulse else self.buttons["max_cap"].grid()
+        self._pulse_preview()
         for key, label in self.labels.items():
-            visible = not (key in ("second", "period") and mode not in TRACKING
+            visible = not (key == "overload_speed" and not pulse
+                           or key == "cap" and pulse
+                           or key in ("second", "period") and mode not in TRACKING
                            or key == "acceleration" and mode not in SPEED
                            or key in ("kp", "kd") and mode not in POSITION
                            or key in ("position_speed", "position_acceleration") and mode != PLANNED_POSITION)
             tag = ("peak_cap" if mode == "locked" else "phase_cap") if key == "cap" else key
             if key == "duration" and mode in ("position", PLANNED_POSITION):
                 tag = "hold_time"
-            title = self._t(tag).format(limit=self.motor.current_limit(mode))
-            if key in ("target", "second"):
+            if pulse and key in ("target", "duration"):
+                tag = "overload_" + key
+            if high and key == "duration":
+                tag = "high_hold_time" if mode in HOLD_MODES else "overload_duration"
+            title = self._t(tag).format(limit=self._max_cap())
+            if not pulse and key in ("target", "second"):
                 title += " (" + self._t(axis) + ")"
             label.configure(text=title)
             for widget in (label, self.entries[key]):
                 widget.grid() if visible else widget.grid_remove()
         self.apply_speed_button.configure(text=self._t("apply_speed" if mode == "speed" else "apply_target"))
-        if mode in ("speed", "position", "torque"):
+        if not high and mode in ("speed", "position", "torque"):
             self.apply_speed_button.grid()
         else:
             self.apply_speed_button.grid_remove()
         for key, button in self.buttons.items():
-            button.configure(text=self._t(key))
-        self.value_label.configure(text=self._t("planned_position_values" if mode == PLANNED_POSITION else "values"))
+            tag = key
+            if key == "start":
+                tag = "overload_enable" if pulse else "high_speed_start" if speed_window else "high_start" if high else key
+            elif key == "load_once" and speed_window:
+                tag = "high_load"
+            button.configure(text=self._t(tag))
+        self.value_label.configure(text=self._t("overload_values" if pulse else
+                                                "planned_position_values" if mode == PLANNED_POSITION else "values"))
         if self.status_key in LABELS:
             self.status.set(self._status_text(self.status_key))
         self._render_timing()
+        self._show_speed_trace(time.monotonic())
         self._enabled_state()
 
     def _enabled_state(self):
         busy = self.session is not None
-        self.buttons["max_cap"].configure(state="disabled" if busy else "normal")
+        pulse = self.mode == OVERLOAD
+        self.buttons["max_cap"].configure(state="disabled" if busy or pulse else "normal")
+        self.confirm.configure(state="disabled" if busy else "normal")
+        can_load = isinstance(self.session, OverloadSession) and self.session.can_load(time.monotonic())
+        self.buttons["load_once"].configure(state="normal" if can_load else "disabled")
         self.motor_combo.configure(state="disabled" if busy else "readonly")
         self.combo.configure(state="disabled" if busy else "readonly")
-        live_target = busy and self.mode in ("speed", "position", "torque") and self.session.phase == "run"
+        live_target = (busy and not isinstance(self.session, OverloadSession)
+                       and self.mode in ("speed", "position", "torque") and self.session.phase == "run")
         self.apply_speed_button.configure(state="normal" if live_target else "disabled")
         for key, entry in self.entries.items():
             editable = not busy or (live_target and key == "target")
             entry.configure(state="normal" if editable else "disabled")
-        self.buttons["start"].configure(state="disabled" if busy else "normal")
+        blocked = busy or ((pulse or self._high_limit()) and not self.confirmed.get())
+        self.buttons["start"].configure(state="disabled" if blocked else "normal")
         self.buttons["export"].configure(state="normal" if self.rows and not busy else "disabled")
         self.buttons["diagnostics"].configure(state="normal" if self.report and not busy else "disabled")
 
     def apply_speed(self):
         session = self.session
-        if session is None or session.phase != "run" or session.profile.mode not in ("speed", "position", "torque"):
+        if (session is None or isinstance(session, OverloadSession) or session.phase != "run"
+                or session.profile.mode not in ("speed", "position", "torque")):
             return
         try:
             updated = replace(session.profile, target=self._input("target"))
@@ -379,7 +552,7 @@ class FawDynoPanel(ttk.Frame):
 
     def _begin_report(self):
         mode = self.mode
-        keys = ["target", "duration", "cap"]
+        keys = ["target", "duration", "overload_speed" if mode == OVERLOAD else "cap"]
         if mode in TRACKING:
             keys.extend(("second", "period"))
         if mode in SPEED:
@@ -408,6 +581,13 @@ class FawDynoPanel(ttk.Frame):
             "can_node_id": None, "can_host_id": None, "firmware_protocol_0x7040": None,
             "last_rs485_identity_before_start": list(self.firmware_lines.values()),
         }
+        if self._high_limit():
+            self.report.update(high_current=True, interlocks_confirmed=self.confirmed.get(),
+                               run_mode=0x42 if mode == "speed" else HIGH_MODES[mode],
+                               pulse_requested_at=None)
+        if mode == OVERLOAD:
+            self.report.update(target_unit="signed phase Arms equivalent", overload_speed_unit="motor " + self.units.speed,
+                               interlocks_confirmed=self.confirmed.get(), pulse_requested_at=None)
         self.last_feedback_status = None
         for line in self.log_context:
             self._record_line("[before start] " + line)
@@ -421,6 +601,7 @@ class FawDynoPanel(ttk.Frame):
 
     def _delay_text(self, session, now, expired=False):
         names = {0x7043: "reject_read", 0x701B: "speed_read", 0x7047: "angle_read", 0x7063: "phase_read"}
+        names.update({STATUS: "overload", 0x7085: "overload", **{i: "temperature_max" for i in TEMPERATURES}})
         details = []
         for index in session.delayed(now, 0.8 if expired else 0.5):
             name = self._t(names[index]) if index in names else "Iq"
@@ -439,14 +620,25 @@ class FawDynoPanel(ttk.Frame):
         if self.session is not None:
             if self.session.profile.mode == PLANNED_POSITION and reason != "final_result":
                 self.report["verdict"] = "precision_incomplete" if reason == "precision_incomplete" else "precision_unverified"
+            if isinstance(self.session, OverloadSession):
+                self.report.update(pulse=self.session.pulse, inhibit_bits=self.session.inhibit,
+                                   trigger_attempted=self.session.load_at is not None, fault_word=self.session.fault_word,
+                                   last_ntc_C=[self.session.samples.get(i) for i in TEMPERATURES])
             self.report.update(startup_phase=self.session.phase, setup_events=self.session.setup_events,
                                enable_sent=self.session.enable_at is not None,
                                last_enable_mode=self.session.enable_mode)
         self.report["reason_display"] = self._status_text(reason)
+        if isinstance(self.session, OverloadSession) and self.session.start_time is not None:
+            temperature = self.session.board_temperature(time.monotonic())
+            self.report["last_board_ntc_max_C"] = temperature
+            if self.on_sample:
+                self.on_sample()
         if self.session is not None and self.session.start_time is not None:
             now = time.monotonic()
             session = self.session
             self.report["run_elapsed_s"] = round(now - session.start_time, 4)
+            if session.speed_trace is not None:
+                self.report["speed_pi"] = dict(session.speed_trace.stats, supported=session.speed_trace.supported)
             self.report["can_polls"] = {f"0x{index:04X}": item.summary(now)
                                         for index, item in session.poll_stats.items()}
             self._update_quality(session)
@@ -473,6 +665,25 @@ class FawDynoPanel(ttk.Frame):
             self._end_report("cannot")
             self._report("cannot", "error")
             return
+        high = self._high_limit()
+        if (high or self.mode == OVERLOAD) and not self.confirmed.get():
+            reason = "high_confirm" if high else "overload_confirm"
+            self._end_report(reason)
+            self._report(reason, "error")
+            return
+        if self.mode == OVERLOAD:
+            try:
+                profile = OverloadProfile(self._input("target"), self._input("overload_speed"),
+                                          self._input("duration"), self.motor)
+                session = OverloadSession(self.transport(), profile, time.monotonic())
+            except (ValueError, OverflowError) as exc:
+                self._end_report(str(exc))
+                self._report(str(exc), "error")
+                return
+            self.report.update(motor_rpm=profile.motor_rpm, output_rpm=profile.motor_rpm / FAW.ratio,
+                               target_iq_peak_A=profile.target * math.sqrt(2))
+            self._begin_session(session)
+            return
         locked = self.mode == "locked"
         entered_cap = self.fields["cap"].get()
         try:
@@ -480,7 +691,7 @@ class FawDynoPanel(ttk.Frame):
         except ValueError:
             cap = math.nan
         peak_cap = cap if locked else cap * math.sqrt(2)
-        if not MIN_IQ <= peak_cap or not math.isfinite(cap) or cap > self.motor.current_limit(self.mode):
+        if not MIN_IQ <= peak_cap or not math.isfinite(cap) or cap > self._max_cap():
             self.entries["cap"].focus_set()
             self.entries["cap"].selection_range(0, tk.END)
             reason = "peak_cap_invalid" if locked else "phase_cap_invalid"
@@ -490,6 +701,14 @@ class FawDynoPanel(ttk.Frame):
             return
         try:
             value = self._input
+            if high and self.mode == "speed":
+                profile = SpeedOverloadProfile(self._high_speed_target(), cap, value("duration"),
+                                               value("acceleration"), self.motor)
+                session = OverloadSession(self.transport(), profile, time.monotonic())
+                self.report.update(motor_rpm=profile.motor_rpm, output_rpm=profile.motor_rpm / FAW.ratio,
+                                   iq_peak_limit_A=peak_cap, window_ms=session.window_ms)
+                self._begin_session(session)
+                return
             planned = self.mode == PLANNED_POSITION
             target = value("target")
             if planned:
@@ -506,23 +725,95 @@ class FawDynoPanel(ttk.Frame):
                                   value("kp") if self.mode in POSITION else 0,
                                   value("kd") if self.mode in POSITION else 0, self.motor,
                                   position_speed_rad_s=math.radians(value("position_speed") * 6 / self.motor.ratio) if planned else 0,
-                                  position_acceleration_rad_s2=math.radians(value("position_acceleration") * 6 / self.motor.ratio) if planned else 0)
-            self.session = DynoSession(self.transport(), profile, time.monotonic())
-            self.report["setup_events"] = self.session.setup_events
+                                  position_acceleration_rad_s2=math.radians(value("position_acceleration") * 6 / self.motor.ratio) if planned else 0,
+                                  high_current=high)
+            if high:
+                session = OverloadSession(self.transport(), profile, time.monotonic())
+                self.report.update(iq_peak_limit_A=peak_cap, window_ms=session.window_ms)
+            else:
+                session = DynoSession(self.transport(), profile, time.monotonic())
         except (ValueError, OverflowError) as exc:
             self._end_report(str(exc))
             self._report(str(exc), "error")
             return
+        self._begin_session(session)
+
+    def _begin_session(self, session):
+        self.session = session
+        self.report["setup_events"] = session.setup_events
         self.rows = []
         self.report_rows = self.rows
         self.report["can_node_id"] = self.session.node
         self.report["can_host_id"] = self.session.host
         self.values.set("—")
         self.rms_text.set("U / V / W RMS    —")
+        self.last_pi_row = None
+        self._show_speed_trace(time.monotonic())
         self.next_sample = 0
         self._enabled_state()
         self.changed()
         self._tick()
+
+    def _pulse_status(self, session, now):
+        if session.motion:
+            if session.load_at is not None and self.report.get("pulse_requested_at") is None:
+                self.report["pulse_requested_at"] = _now()
+            return "high_motion_run"
+        ready = session.can_load(now)
+        self.buttons["load_once"].configure(state="normal" if ready else "disabled")
+        if session.load_at is None:
+            if session.inhibit and session.inhibit & 8:
+                return "overload_block8"
+            if session.speed_window:
+                return "high_speed_ready" if ready else "high_speed_wait"
+            return "overload_ready" if ready else "overload_wait"
+        if session.speed_window:
+            return {3: "high_speed_up", 4: "high_speed_hold", 5: "high_speed_down"}.get(
+                session.pulse["state"], "overload_sent")
+        return {3: "overload_up", 4: "overload_hold", 5: "overload_down"}.get(
+            session.pulse["state"], "overload_sent")
+
+    def _pulse_sample(self, session, now):
+        def shown(value):
+            return "—" if value is None else f"{value:.2f}"
+        ms = session.pulse["elapsed_ms"]
+        direct, command = (session.sample(i, now) for i in (ID_PEAK, IQ_COMMAND))
+        temperatures = [session.sample(i, now) for i in TEMPERATURES]
+        self.timing.set(self._t("overload_telemetry").format(
+            ms=ms, iq=shown(command), id=shown(direct), temp=" / ".join(map(shown, temperatures))))
+        return ms, session.pulse["state"], session.inhibit, direct, command, *temperatures
+
+    def _show_speed_trace(self, now):
+        trace = self.session.speed_trace if self.session is not None else None
+        if trace is None or self.session.start_time is None:
+            self.pi_text.set("")
+            self.pi_label.grid_remove()
+            return
+        self.pi_label.grid()
+        trace.expire(now)
+        sample = trace.latest
+        if trace.supported is False:
+            self.pi_text.set(self._t("pi_unavailable"))
+        elif sample is None or now - self.session.start_time - sample.elapsed >= 2:
+            self.pi_text.set(self._t("pi_wait"))
+        else:
+            self.pi_text.set(self._t("pi_snapshot").format(
+                t=sample.elapsed, error=self.units.from_rpm(sample.error_rpm), unit=self.units.speed,
+                p=sample.p, i=sample.i, ff=sample.ff, iq=sample.command,
+                cap=self._t("pi_yes" if sample.saturated else "pi_no"),
+                hold=self._t("pi_yes" if sample.held else "pi_no")))
+
+    def _speed_sample(self, session, now):
+        if session.speed_trace is None:
+            return ()
+        self._show_speed_trace(now)
+        sample = session.speed_trace.latest
+        # Do not replicate an old snapshot across UI ticks. The timestamp
+        # belongs to the first request, not the later telemetry display row.
+        if sample is None or sample is self.last_pi_row:
+            return (None,) * len(PI_CSV)
+        self.last_pi_row = sample
+        return sample
 
     def _tick(self):
         self.timer_id = None
@@ -532,11 +823,14 @@ class FawDynoPanel(ttk.Frame):
         try:
             now = time.monotonic()
             complete = session.tick(now)
+            pulse = isinstance(session, OverloadSession)
             final = complete and session.final_position is not None
-            if complete and not final:
+            if complete and not final and not pulse:
                 self.finish("done")
                 return
             self.status_key = session.phase
+            if pulse and session.phase == "run":
+                self.status_key = self._pulse_status(session, now)
             if session.phase == "run" and self.mode == "position":
                 self.status_key = "position_approach" if session.hold_started is None else "position_hold"
             if session.phase == "run" and self.mode == PLANNED_POSITION:
@@ -549,15 +843,20 @@ class FawDynoPanel(ttk.Frame):
             if final:
                 now = session.last_param[0x7047]
                 self.report.update(session.precision_result(), final_sample_elapsed_s=now - session.start_time)
-            if session.start_time is not None and session.target is not None and (final or now >= self.next_sample):
+            if session.start_time is not None and session.target is not None and (complete or now >= self.next_sample):
                 self._update_quality(session)
                 elapsed = now - session.start_time
                 torque = session.torque if session.calibrated else None
                 readings = (session.target, session.velocity, session.iq, torque, session.position)
                 rms = session.rms(now)
-                self.rows.append((elapsed, self.mode, *readings, *rms))
+                board = session.board_temperature(now)
+                extra = self._pulse_sample(session, now) if pulse else ()
+                self.rows.append((elapsed, self.mode, *readings, *rms, board, *extra,
+                                  *self._speed_sample(session, now)))
+                temperature = "—" if board is None else f"{board:.1f} °C"
                 self.rms_text.set("U / V / W RMS    " + "  /  ".join(
-                    "—" if v is None else f"{v:.3f} A" for v in rms))
+                    "—" if v is None else f"{v:.3f} A" for v in rms) +
+                    "   ·   " + self._t("temperature_max") + " " + temperature)
                 self._show_sample(self.rows[-1])
                 if self.on_sample:
                     self.on_sample()
@@ -565,7 +864,12 @@ class FawDynoPanel(ttk.Frame):
             if final:
                 self.finish("final_result")
                 return
-            self.timer_id = self.after(20, self._tick)
+            if complete and pulse:
+                self.finish("overload_done")
+                return
+            monitoring = (session.phase == "run" and session.speed_trace is not None
+                          and session.speed_trace.supported is not False)
+            self.timer_id = self.after(10 if pulse or monitoring else 20, self._tick)
         except (ValueError, OSError, RuntimeError) as exc:
             reason = str(exc)
             if reason.startswith("Dynamometer telemetry timed out"):
@@ -608,15 +912,38 @@ class FawDynoPanel(ttk.Frame):
         if self.session is not None:
             session = self.session
             interrupted = self.report and self.report["ended_at"] is None
+            if isinstance(session, OverloadSession) and reason == "stopped":
+                reason = "overload_manual_stop"
             self._end_report(reason)
             self.session = None
+            self._show_speed_trace(time.monotonic())
+            if isinstance(session, OverloadSession):
+                self.confirmed.set(False)
+                self.fields["target"].set("0")
+                if session.profile.mode in TRACKING:
+                    self.fields["second"].set("0")
+                if interrupted and session.start_time is not None and session.profile.mode != PLANNED_POSITION:
+                    self._schedule_diag(session)
             if interrupted and session.profile.mode == PLANNED_POSITION and session.start_time is not None:
                 self._schedule_diag(session)
-            self.status_key = "stopped"
-            self.status.set(self._t("stopped"))
+            self.status_key = reason if isinstance(session, OverloadSession) else "stopped"
+            self.status.set(self._status_text(self.status_key))
             self._enabled_state()
 
     def _render_timing(self):
+        if self.mode == OVERLOAD or (self.mode != PLANNED_POSITION and self.report
+                                    and self.report["mode"] == self.mode and self.report.get("high_current")):
+            record = (self.report or {}).get("pulse_stop")
+            if record and record.get("missing"):
+                self.timing.set(self._t("overload_no_diag"))
+            elif record:
+                cause = record["cause"]
+                description = (self._t("overload_cause" + str(cause)) if 1 <= cause <= 7 else
+                               self._t("overload_done") if not cause and record["state"] == 6 else f"0x{cause:02X}")
+                self.timing.set(f"{self._t('overload_stop')}  {description}  ·  {record['elapsed_ms']} ms")
+            elif self.session is None:
+                self.timing.set("")
+            return
         data = (self.report or {}).get("position_diagnostics")
         if not data or self.mode != PLANNED_POSITION:
             self.timing.set("")
@@ -633,10 +960,16 @@ class FawDynoPanel(ttk.Frame):
             self.status.set(self._t("diag_failed") + self._t("diag_stop" + str(data["stop_code"]))
                             if data["stop_code"] in range(1, 7) else self._status_text(self.status_key))
 
+    @staticmethod
+    def _pulse_diag(session):
+        # Independent position acceptance keeps the detailed 0x706x diagnosis.
+        return isinstance(session, OverloadSession) and session.profile.mode != PLANNED_POSITION
+
     def _schedule_diag(self, session):
         pending = (session, [])
         self._diag_pending = pending
-        self.timing.set(self._t("diag_read"))
+        if not self._pulse_diag(session):
+            self.timing.set(self._t("diag_read"))
         self.after(150, lambda: self._read_diag(pending))
 
     def _read_diag(self, pending):
@@ -660,7 +993,7 @@ class FawDynoPanel(ttk.Frame):
             self.report["reason_display"] = self.status.get()
             return
         try:
-            session._param(0x7066 + count)
+            session._param(STATUS if self._pulse_diag(session) else 0x7066 + count)
         except (OSError, ValueError, RuntimeError):
             self._diag_timeout(pending, count)
             return
@@ -669,17 +1002,30 @@ class FawDynoPanel(ttk.Frame):
     def _diag_timeout(self, pending, count):
         if self._diag_pending is pending and len(pending[1]) == count:
             self._diag_pending = None
-            self.report["position_diagnostics"] = {"missing": True}
+            key = "pulse_stop" if self._pulse_diag(pending[0]) else "position_diagnostics"
+            self.report[key] = {"missing": True}
             self._render_timing()
 
     def receive_diag(self, frame):
         pending = self._diag_pending
         session, words = pending
         kind, source, dest = split_id(frame.arbitration_id)
+        pulse = self._pulse_diag(session)
+        expected = STATUS if pulse else 0x7066 + len(words)
         if (kind != 17 or source & 255 != session.node or dest != session.host
-                or len(frame.data) != 8 or int.from_bytes(frame.data[:2], "little") != 0x7066 + len(words)):
+                or len(frame.data) != 8 or int.from_bytes(frame.data[:2], "little") != expected):
             return False
         word = int.from_bytes(frame.data[4:], "little")
+        if pulse:
+            if source >> 8:
+                self._diag_timeout(pending, 0)
+            elif (word & 255) in (6, 7):
+                # Ignore an in-flight pre-stop RUN sample.
+                self._diag_pending = None
+                self.report["pulse_stop"] = decode_status(word)
+                self._render_timing()
+                self.report["pulse_stop_display"] = self.timing.get()
+            return True
         if source >> 8 or (not words and word >> 24 not in (0xD1, 0xD2)):
             self._diag_timeout(pending, len(words))
         else:
@@ -694,7 +1040,11 @@ class FawDynoPanel(ttk.Frame):
         if self.session and self.session.configured:
             self.stop_motor()
         self.cancel()
-        passed = reason == "done"
+        passed = reason in ("done", "overload_done")
+        if isinstance(session, OverloadSession):
+            self.status_label.configure(foreground="#167343" if passed else "#ab2424")
+            if not passed and session.start_time is not None and self._pulse_diag(session):
+                self._schedule_diag(session)
         if reason == "final_result":
             verdict = self.report["verdict"]
             passed = verdict == "precision_pass"

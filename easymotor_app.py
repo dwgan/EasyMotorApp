@@ -33,6 +33,7 @@ from easymotor.branding import apply_window_icon, configure_windows_app_id
 from easymotor.controllers import WaveformStore
 from easymotor.features.can_parameters import CanParameterPanel
 from easymotor.features.faw_dyno import FawDynoPanel
+from easymotor.features.speed_pi import SpeedPIPanel
 from easymotor.features.mit_bench import MitBenchPanel
 from easymotor.can_units import CanUnits
 from easymotor.features.demo import DemoView
@@ -701,9 +702,9 @@ class EasyMotorApp(tk.Tk):
             self.engineer_notebook.add(tab, text=chinese)
 
         overview_interfaces = ttk.LabelFrame(
-            self.engineer_overview_tab, text="接口状态", padding=12
+            self.engineer_overview_tab, text="接口状态", padding=(8, 2)
         )
-        overview_interfaces.pack(fill=tk.X, padx=8, pady=8)
+        overview_interfaces.pack(fill=tk.X, padx=8, pady=2)
         ttk.Label(overview_interfaces, text="CAN 运动接口").grid(
             row=0, column=0, padx=(0, 18), sticky="w"
         )
@@ -711,17 +712,19 @@ class EasyMotorApp(tk.Tk):
             row=0, column=1, sticky="w"
         )
         ttk.Label(overview_interfaces, text="RS485 Debug 接口").grid(
-            row=1, column=0, padx=(0, 18), pady=(8, 0), sticky="w"
+            row=1, column=0, padx=(0, 18), sticky="w"
         )
         ttk.Label(overview_interfaces, textvariable=self.debug_connection_var).grid(
-            row=1, column=1, pady=(8, 0), sticky="w"
+            row=1, column=1, sticky="w"
         )
         overview_interfaces.columnconfigure(2, weight=1)
 
-        profile = ttk.LabelFrame(self.engineer_overview_tab, text="设备运行配置 / Drive profile", padding=10)
-        profile.pack(fill=tk.X, padx=8, pady=4)
+        profile = ttk.LabelFrame(self.engineer_overview_tab, text="设备运行配置 / Drive profile", padding=(8, 2))
+        profile.pack(fill=tk.X, padx=8, pady=2)
         self.board_app_version = tk.StringVar(value="App firmware: —")
-        ttk.Label(profile, textvariable=self.board_app_version).pack(anchor="w")
+        profile_info = ttk.Frame(profile)
+        profile_info.pack(anchor="w")
+        ttk.Label(profile_info, textvariable=self.board_app_version).pack(side=tk.LEFT)
         fields = ttk.Frame(profile)
         fields.pack(anchor="w")
         def field(column, label, choices, editable=False):
@@ -741,35 +744,36 @@ class EasyMotorApp(tk.Tk):
         self.profile_request = None
         self.profile_status = LocalizedStringVar(self, self.language_var.get, "请先读取设备配置")
         self.profile_field = LocalizedStringVar(self, self.language_var.get, "")
-        self.profile_policy = ttk.Combobox(profile, state="readonly", values=("弱磁禁止使能", "弱磁告警"))
-        self.profile_policy.pack(side=tk.TOP, anchor="w")
+        self.profile_policy = field(4, "弱磁策略", ("弱磁禁止使能", "弱磁告警"))
         ttk.Label(profile, textvariable=self.profile_status).pack(anchor="w")
-        ttk.Label(profile, textvariable=self.profile_field).pack(anchor="w")
+        ttk.Label(profile_info, textvariable=self.profile_field).pack(side=tk.LEFT, padx=(16, 0))
         for title, action in (("读取设备", self._read_drive_profile),
                               ("恢复机型默认值到草稿", self._default_drive_profile),
                               ("保存并回读", self._save_drive_profile)):
             ttk.Button(profile, text=title, command=action).pack(side=tk.LEFT, padx=3)
 
-        overview_motor = ttk.LabelFrame(
-            self.engineer_overview_tab, text="电机与安全状态", padding=12
+        self.speed_pi = SpeedPIPanel(
+            self.engineer_overview_tab, self.language_var.get, self._speed_pi_target,
+            self._speed_pi_ready, self._update_control_state, self._operation_log,
         )
-        overview_motor.pack(fill=tk.X, padx=8, pady=(0, 8))
+        self.speed_pi.pack(fill=tk.X, padx=8, pady=(0, 4))
+
+        overview_motor = ttk.LabelFrame(
+            self.engineer_overview_tab, text="电机与安全状态", padding=(8, 2)
+        )
+        overview_motor.pack(fill=tk.X, padx=8)
         ttk.Label(
             overview_motor,
             textvariable=self.engineer_can_status_var,
             font=("Microsoft YaHei UI", 12),
         ).pack(anchor="w")
-        ttk.Label(overview_motor, textvariable=self.can_feedback_var).pack(
-            anchor="w", pady=(8, 0)
-        )
-        ttk.Label(overview_motor, textvariable=self.temperature_var).pack(
-            anchor="w", pady=(8, 0)
-        )
+        ttk.Label(overview_motor, textvariable=self.can_feedback_var).pack(anchor="w")
+        ttk.Label(overview_motor, textvariable=self.temperature_var).pack(anchor="w")
         ttk.Label(
             overview_motor,
             text="正常运动使用 CAN；RS485 可执行受限的编码器调试。",
             foreground=WARNING_TEXT,
-        ).pack(anchor="w", pady=(10, 0))
+        ).pack(anchor="w")
 
         can_connection = ttk.LabelFrame(
             self.engineer_can_tab, text="CAN 运动连接", padding=(8, 3)
@@ -1022,7 +1026,7 @@ class EasyMotorApp(tk.Tk):
                      and not self.can_detection_active and self.can_node_change_pending is None),
             self.stop_motor, self._update_control_state, operation_log=self._operation_log,
         )
-        self.faw_dyno.on_sample = self._render_can_feedback
+        self.faw_dyno.on_sample = self._render_dyno_feedback
         self.can_tools.add(self.faw_dyno)
         self.can_tools.bind("<<NotebookTabChanged>>", lambda event: self._render_can_feedback(), add="+")
         self.firmware_panel = FirmwareUpdatePanel(
@@ -1131,6 +1135,11 @@ class EasyMotorApp(tk.Tk):
     def _translate_engineer_widgets(self) -> None:
         """Translate static engineering labels; raw protocol tokens stay unchanged."""
         self._translate_widget_tree(self.engineer_view)
+        policy = self.profile_policy.current()
+        self.profile_policy.configure(values=(self._ui("弱磁禁止使能"), self._ui("弱磁告警")))
+        if policy >= 0:
+            self.profile_policy.current(policy)
+        self.speed_pi.refresh_language()
         if "faw_dyno" in self.__dict__:
             english = self.language_var.get() == "en"
             self.can_tools.tab(self.can_standard, text=FAW_DYNO_TEXT["tab_standard"][int(english)])
@@ -1292,7 +1301,7 @@ class EasyMotorApp(tk.Tk):
         return None
 
     def _firmware_operation_idle(self):
-        return (not self._motor_activity_active() and self.mci_state in (None, 0)
+        return (not self._speed_pi_busy() and not self._motor_activity_active() and self.mci_state in (None, 0)
                 and not self.can_parameter_panel.busy and not self.can_detection_active
                 and self.can_node_change_pending is None)
 
@@ -1325,7 +1334,7 @@ class EasyMotorApp(tk.Tk):
         self._render_can_connection_text()
 
     def start_demo_run(self, direction: int, speed_rpm: int, continuous: bool) -> None:
-        if self._firmware_active():
+        if self._firmware_active() or self._speed_pi_busy():
             return
         other_active = bool(
             self._dyno_active()
@@ -1378,7 +1387,7 @@ class EasyMotorApp(tk.Tk):
 
     def start_interactive_demo(self, mode_name: str) -> None:
         """Start one of the host-side 100 Hz MIT interaction models."""
-        if self._firmware_active():
+        if self._firmware_active() or self._speed_pi_busy():
             return
         try:
             mode = InteractiveDemoMode(mode_name)
@@ -1526,7 +1535,10 @@ class EasyMotorApp(tk.Tk):
             text = tr(language, "reading")
         else:
             text = tr(language, "unavailable")
-        activity = self._motor_activity_active() or self.can_parameter_panel.busy or self._firmware_active()
+        if "speed_pi" in vars(self):
+            self.speed_pi.refresh_state()
+        activity = (self._motor_activity_active() or self.can_parameter_panel.busy
+                    or self._firmware_active() or self._speed_pi_busy())
         run_enabled = bool(
             self.connected
             and self.mci_state in (0, 6)
@@ -1596,7 +1608,8 @@ class EasyMotorApp(tk.Tk):
                 elif action == "disable":
                     button.state(["!disabled"])
                 else:
-                    button.state(["disabled"] if dyno_active or self.stop_pending else ["!disabled"])
+                    button.state(["disabled"] if dyno_active or self.stop_pending or self._speed_pi_busy()
+                                 else ["!disabled"])
 
     def on_language_changed(self) -> None:
         self.title(window_title(tr(self.language_var.get(), "app_title")))
@@ -1962,7 +1975,7 @@ class EasyMotorApp(tk.Tk):
                 "CAN", "Connect the USB-CAN adapter before detecting a device."
             )
             return
-        if self._motor_activity_active() or self.can_parameter_panel.busy:
+        if self._motor_activity_active() or self.can_parameter_panel.busy or self._speed_pi_busy():
             messagebox.showwarning(
                 "CAN", "Stop the motor and parameter operations before detection."
             )
@@ -2028,6 +2041,7 @@ class EasyMotorApp(tk.Tk):
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
         if hasattr(self, "profile_values"):
+            self.speed_pi.reset()
             self.board_app_version.set("App firmware: —")
             self.profile_motor.set("")
             self.profile_kt.set("")
@@ -2351,6 +2365,9 @@ class EasyMotorApp(tk.Tk):
                 return
             if self.faw_dyno.receive(frame):
                 return
+        if "speed_pi" in vars(self) and self.speed_pi.receive(frame):
+            self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
+            return
         # Accept identity and profile replies only from the enumerated motor.
         transport = self.can_transport if (frame.arbitration_id >> 24) in (17, 31) else None
         kind, source, destination = split_id(frame.arbitration_id)
@@ -3007,7 +3024,7 @@ class EasyMotorApp(tk.Tk):
             return
         if self.encoder_debug_supported is not True or self.encoder_debug_sync_mode is not None:
             return
-        if self.streaming or self._motor_activity_active() or self.can_parameter_panel.busy:
+        if self.streaming or self._motor_activity_active() or self.can_parameter_panel.busy or self._speed_pi_busy():
             messagebox.showwarning(
                 "Encoder debug", "Stop CAN motion and waveform streaming before encoder diagnostics.", parent=self
             )
@@ -3951,6 +3968,9 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
+        if self._speed_pi_busy():
+            self._operation_log("error", "Enable blocked during PI configuration.\n")
+            return False
         if self._dyno_active() or self._firmware_active() or self._firmware_needs_feedback():
             self._operation_log("error", "Enable blocked: dynamometer or firmware session active.")
             return False
@@ -4582,9 +4602,32 @@ class EasyMotorApp(tk.Tk):
             self.log_popup = None
             self.log_popup_text = None
 
+    def _speed_pi_busy(self) -> bool:
+        panel = vars(self).get("speed_pi")
+        return panel is not None and panel.busy
+
+    def _speed_pi_target(self):
+        t = self.can_transport
+        if (self.connected and self.active_interface == "can" and self.can_uid is not None
+                and t is not None and getattr(t, "listen_only", False) is not True
+                and not self._firmware_active() and not self._firmware_needs_feedback()
+                and not self.can_detection_active and self.can_node_change_pending is None):
+            return t, self.can_uid, t.node_id, t.host_id
+        return None
+
+    def _speed_pi_ready(self):
+        feedback = self._last_can_feedback
+        return (self._speed_pi_target() is not None and self._parameter_operation_idle()
+                and (feedback is None or (feedback.node_id == self.can_transport.node_id
+                     and feedback.mode == MODE_RESET and not feedback.faults))
+                and self.pending_mit_single_command is None and self.pending_interactive_demo is None
+                and not self.can_fault_latched and not self.can_parameter_panel.busy
+                and not self.profile_queue)
+
     def _parameter_connection_ready(self) -> bool:
         return bool(
             self.connected
+            and not self._speed_pi_busy()
             and self.active_interface == "can"
             and self.can_transport is not None
             and self.can_uid is not None
@@ -4637,6 +4680,7 @@ class EasyMotorApp(tk.Tk):
             self.after_cancel(self.profile_timer)
             self.profile_timer = None
         self.profile_queue.clear()
+        self.speed_pi.refresh_state()
 
     def _send_profile_read(self, attempt=1):
         self.profile_timer = None
@@ -4667,6 +4711,8 @@ class EasyMotorApp(tk.Tk):
             if self.profile_timer is not None:
                 self.after_cancel(self.profile_timer)
             self.profile_queue.pop(0)
+            if not self.profile_queue:
+                self.speed_pi.refresh_state()
             self.profile_timer = self.after(5, self._send_profile_read)
 
     def _read_drive_profile(self) -> None:
@@ -4681,6 +4727,7 @@ class EasyMotorApp(tk.Tk):
             self.profile_status.set("请连接并枚举 CAN 设备")
             return
         self.profile_queue = [0x7054, 0x7050, 0x7051, 0x7052, 0x7053]
+        self.speed_pi.refresh_state()
         self._send_profile_read()
 
     def _default_drive_profile(self) -> None:
@@ -4800,7 +4847,7 @@ class EasyMotorApp(tk.Tk):
             self.profile_status.set(status)
             return
         if index == 0x3005:
-            self.board_temperature_c = float(value) / 10.0
+            self.board_temperature_c = None if value == -32768 else float(value) / 10.0
         elif index == 0x3006:
             self.motor_temperature_c = float(value) / 10.0
         elif index == 0x7032:
@@ -4837,6 +4884,13 @@ class EasyMotorApp(tk.Tk):
                 motor=shown(self.motor_temperature_c),
             )
         )
+
+    def _render_dyno_feedback(self) -> None:
+        session = self.faw_dyno.session
+        if session is not None:
+            self.board_temperature_c = session.board_temperature(time.monotonic())
+            self._render_temperature_text()
+        self._render_can_feedback()
 
     def _render_can_feedback(self) -> None:
         feedback = getattr(self, "_last_can_feedback", None)
@@ -4884,7 +4938,7 @@ class EasyMotorApp(tk.Tk):
                 and not self.start_waiting
                 and not self.stop_pending
             ):
-                if self.profile_queue:
+                if self.profile_queue or self._speed_pi_busy():
                     return
                 indices = (0x3005, 0x3006, 0x7032, 0x7033, 0x7029)
                 if self.mci_state == 6:
