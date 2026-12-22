@@ -1022,7 +1022,9 @@ class EasyMotorApp(tk.Tk):
                      and not self.can_detection_active and self.can_node_change_pending is None),
             self.stop_motor, self._update_control_state, operation_log=self._operation_log,
         )
+        self.faw_dyno.on_sample = self._render_can_feedback
         self.can_tools.add(self.faw_dyno)
+        self.can_tools.bind("<<NotebookTabChanged>>", lambda event: self._render_can_feedback(), add="+")
         self.firmware_panel = FirmwareUpdatePanel(
             self.can_tools, language=self.language_var.get, target=self._firmware_target,
             idle=self._firmware_operation_idle, changed=self._update_control_state,
@@ -2335,6 +2337,9 @@ class EasyMotorApp(tk.Tk):
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             return
         if self._firmware_active():
+            return
+        panel = vars(self).get("faw_dyno")
+        if panel is not None and getattr(panel, "_diag_pending", None) and panel.receive_diag(frame):
             return
         if self._dyno_active():
             session = self.faw_dyno.session
@@ -4834,10 +4839,26 @@ class EasyMotorApp(tk.Tk):
         )
 
     def _render_can_feedback(self) -> None:
-        feedback = self._last_can_feedback
+        feedback = getattr(self, "_last_can_feedback", None)
         if feedback is None:
             return
 
+        if hasattr(self, "can_tools") and self.can_tools.select() == str(self.faw_dyno):
+            panel = self.faw_dyno
+            session = panel.session
+            angle = session.position if session else (panel.rows[-1][6] if panel.rows else None)
+            value = "—" if angle is None else f"{self.can_units.from_rad(angle):.6f} {self.can_units.angle}"
+            label = panel._t("snapshot")
+            if not session and not panel.rows:
+                label = panel._t("protocol_position")
+                value = f"{self.can_units.from_rad(feedback.position_rad):.3f} {self.can_units.angle}"
+            speed = self.can_units.from_rad_s(feedback.velocity_rad_s)
+            if session and session.velocity is not None:
+                speed = self.can_units.from_rpm(session.velocity / session.profile.motor.ratio)
+            self.can_feedback_var.set(
+                f"mode={feedback.mode} faults=0x{feedback.faults:02X}  {label}={value}  "
+                f"{panel._t('output_rate')}={speed:.3f} {self.can_units.speed}  Type2 T={feedback.torque_nm:.3f} Nm")
+            return
         label = FAW_DYNO_TEXT["protocol_position"][int(self.language_var.get() == "en")]
         motion = self.can_units.feedback(feedback).replace("pos=", label + "=")
         self.can_feedback_var.set(

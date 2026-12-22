@@ -26,6 +26,18 @@ class DynoTests(unittest.TestCase):
     def feedback(self, mode=2):
         return CanFrame(make_id(2, 21 + (mode << 14), 253), bytes.fromhex("8000800080000000"))
 
+    def test_faw_torque_rejects_moving_start_only(self):
+        for raw in (0xad38, 0x52c7):
+            session = DynoSession(self.io, profile("torque"), 0)
+            session.phase = "pre_enable"
+            session.send_after = 0.04
+            data = struct.pack(">HHHH", 0x8000, raw, 0x8000, 0)
+            with self.assertRaisesRegex(RuntimeError, "shaft_moving"):
+                session.receive(CanFrame(make_id(2, 21, 253), data), 0.02)
+            self.assertIsNone(session.enable_at)
+            session.phase = "run"
+            session.receive(CanFrame(make_id(2, 21 + (2 << 14), 253), data), 1)
+
     def begin(self, mode):
         now = -1.4
         session = DynoSession(self.io, profile(mode), now)

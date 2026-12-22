@@ -32,6 +32,38 @@ def _now():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def decode_timing(words):
+    flags, motion, first, settled, longest, elapsed, peak = words[:7]
+    def ms(value):
+        return None if value == 0xFFFFFFFF else value
+    return dict(stop_code=flags & 255, last_limit=(flags >> 8) & 255,
+                resets=(flags >> 16) & 255, motion_ms=ms(motion), first_ms=ms(first),
+                settled_ms=ms(settled), longest_ms=longest, elapsed_ms=elapsed,
+                overshoot_rad=peak / 1e6)
+
+
+def format_timing(data, zh, units):
+    def label(key):
+        return LABELS["diag_" + key][int(not zh)]
+    def pick(prefix, code):
+        return label(prefix + str(code)) if "diag_" + prefix + str(code) in LABELS else str(code)
+    def seconds(key):
+        value = data[key]
+        return "—" if value is None else f"{value / 1000:.3f} s"
+    details = []
+    if data["stop_code"]:
+        details.append(label("cause") + pick("stop", data["stop_code"]))
+    if data["last_limit"]:
+        details.append(label("limit") + pick("limit", data["last_limit"]))
+    labels = [label(key) for key in ("motion", "first", "ts", "hold", "elapsed")]
+    times = [f"{label} {seconds(key)}" for label, key in zip(
+        labels, ("motion_ms", "first_ms", "settled_ms", "longest_ms", "elapsed_ms"))]
+    peak = units.from_rad(data["overshoot_rad"])
+    details.append(label("peak") + f"{peak:.6f} {units.angle}")
+    details.append(label("resets") + str(data["resets"]))
+    return "   ".join(details) + "\n" + "   ".join(times)
+
+
 class FawDynoPanel(ttk.Frame):
     def __init__(self, parent, language, transport, ready, stop, changed, operation_log=None):
         super().__init__(parent, padding=12)
@@ -62,6 +94,7 @@ class FawDynoPanel(ttk.Frame):
         self.rms_text = tk.StringVar(value="U / V / W RMS    —")
         self.labels = {}
         self.entries = {}
+        self._settings = {}
         self.fields = {}
         self.motor = FAW
         self.motor_label = ttk.Label(self)
@@ -99,6 +132,11 @@ class FawDynoPanel(ttk.Frame):
             self.buttons[key].grid(row=0, column=i, padx=(0, 8))
         self.status_label = ttk.Label(self, textvariable=self.status, wraplength=660)
         self.status_label.grid(row=8, column=0, columnspan=4, sticky="w")
+        self._diag_pending = None
+        self.on_sample = None
+        self.timing = tk.StringVar()
+        ttk.Label(self, textvariable=self.timing, wraplength=780).grid(
+            row=13, column=0, columnspan=4, sticky="w")
         self.quality = tk.StringVar()
         ttk.Label(self, textvariable=self.quality).grid(row=12, column=0, columnspan=4, sticky="w")
         self.value_label = ttk.Label(self)
@@ -215,25 +253,31 @@ class FawDynoPanel(ttk.Frame):
     def _available_modes(self):
         return MODES if self.motor == FAW else tuple(mode for mode in MODES if mode != PLANNED_POSITION)
 
+    def _remember_settings(self):
+        self._settings[self.motor.name, self.mode] = (self.fields["cap"].get(), self.fields["duration"].get())
+
     def _select_motor(self, event=None):
+        self._remember_settings()
         self.motor = DYNO_MOTORS[self.motor_combo.current()]
         self.fields["acceleration"].set(str(self.units.from_rpm(min(300, self.motor.max_acceleration))))
         if self.mode not in self._available_modes():
             self.mode = MODES[0]
         self.refresh_language()
-        self._select_mode()
+        self._select_mode(restore=True)
 
     def use_max_cap(self):
         if self.session is None:
             cap = self.motor.current_limit(self.mode)
             self.fields["cap"].set(f"{cap:g}")
 
-    def _select_mode(self, event=None):
-        previous_mode = self.mode
+    def _select_mode(self, event=None, restore=False):
+        if not restore:
+            self._remember_settings()
         self.mode = self._available_modes()[self.combo.current()]
-        if self.mode == PLANNED_POSITION and previous_mode != self.mode:
-            self.fields["cap"].set("1")
-            self.fields["duration"].set("2")
+        saved_cap, duration = self._settings.get((self.motor.name, self.mode),
+                                                 ("1", "2" if self.mode == PLANNED_POSITION else "1"))
+        self.fields["cap"].set(saved_cap)
+        self.fields["duration"].set(duration)
         cap = self.motor.current_limit(self.mode)
         try:
             previous = float(self.fields["cap"].get())
@@ -282,6 +326,7 @@ class FawDynoPanel(ttk.Frame):
         self.value_label.configure(text=self._t("planned_position_values" if mode == PLANNED_POSITION else "values"))
         if self.status_key in LABELS:
             self.status.set(self._status_text(self.status_key))
+        self._render_timing()
         self._enabled_state()
 
     def _enabled_state(self):
@@ -420,6 +465,8 @@ class FawDynoPanel(ttk.Frame):
             return
         self.refresh_language()
         self._begin_report()
+        self._diag_pending = None
+        self.timing.set("")
         self.quality.set("")
         self.status_label.configure(foreground="")
         if not self.ready():
@@ -512,6 +559,8 @@ class FawDynoPanel(ttk.Frame):
                 self.rms_text.set("U / V / W RMS    " + "  /  ".join(
                     "—" if v is None else f"{v:.3f} A" for v in rms))
                 self._show_sample(self.rows[-1])
+                if self.on_sample:
+                    self.on_sample()
                 self.next_sample = now + 0.1
             if final:
                 self.finish("final_result")
@@ -557,13 +606,90 @@ class FawDynoPanel(ttk.Frame):
             self.after_cancel(self.timer_id)
             self.timer_id = None
         if self.session is not None:
+            session = self.session
+            interrupted = self.report and self.report["ended_at"] is None
             self._end_report(reason)
             self.session = None
+            if interrupted and session.profile.mode == PLANNED_POSITION and session.start_time is not None:
+                self._schedule_diag(session)
             self.status_key = "stopped"
             self.status.set(self._t("stopped"))
             self._enabled_state()
 
+    def _render_timing(self):
+        data = (self.report or {}).get("position_diagnostics")
+        if not data or self.mode != PLANNED_POSITION:
+            self.timing.set("")
+            return
+        zh = self.language().startswith("zh")
+        if data.get("missing"):
+            self.timing.set(self._t("diag_missing"))
+            return
+        info = format_timing(data, zh, self.units)
+        if "clip_ms" in data:
+            info += "\n" + self._t("diag_extra").format(**data)
+        self.timing.set(info)
+        if self.status_key in ("precision_incomplete", "Motor left RUN") and data["stop_code"]:
+            self.status.set(self._t("diag_failed") + self._t("diag_stop" + str(data["stop_code"]))
+                            if data["stop_code"] in range(1, 7) else self._status_text(self.status_key))
+
+    def _schedule_diag(self, session):
+        pending = (session, [])
+        self._diag_pending = pending
+        self.timing.set(self._t("diag_read"))
+        self.after(150, lambda: self._read_diag(pending))
+
+    def _read_diag(self, pending):
+        if self._diag_pending is not pending:
+            return
+        session, words = pending
+        link = self.transport()
+        if (link is not session.transport or link is None or getattr(link, "listen_only", False)
+                or link.node_id != session.node or self.session is not None):
+            self._diag_pending = None
+            return
+        count = len(words)
+        if (count == 7 and words[0] >> 24 == 0xD1) or count == 11:
+            self._diag_pending = None
+            data = self.report["position_diagnostics"] = decode_timing(words)
+            if count == 11:
+                flags = words[10]
+                data.update(clip_ms=words[7], slew_ms=words[8], error_urad=(words[9] ^ 0x80000000) - 0x80000000,
+                            pos=flags & 255, speed=(flags >> 8) & 255, drift=(flags >> 16) & 255)
+            self._render_timing()
+            self.report["reason_display"] = self.status.get()
+            return
+        try:
+            session._param(0x7066 + count)
+        except (OSError, ValueError, RuntimeError):
+            self._diag_timeout(pending, count)
+            return
+        self.after(250, lambda: self._diag_timeout(pending, count))
+
+    def _diag_timeout(self, pending, count):
+        if self._diag_pending is pending and len(pending[1]) == count:
+            self._diag_pending = None
+            self.report["position_diagnostics"] = {"missing": True}
+            self._render_timing()
+
+    def receive_diag(self, frame):
+        pending = self._diag_pending
+        session, words = pending
+        kind, source, dest = split_id(frame.arbitration_id)
+        if (kind != 17 or source & 255 != session.node or dest != session.host
+                or len(frame.data) != 8 or int.from_bytes(frame.data[:2], "little") != 0x7066 + len(words)):
+            return False
+        word = int.from_bytes(frame.data[4:], "little")
+        if source >> 8 or (not words and word >> 24 not in (0xD1, 0xD2)):
+            self._diag_timeout(pending, len(words))
+        else:
+            self.report.setdefault("diagnostic_words", {})[f"0x{0x7066 + len(words):04X}"] = word
+            words.append(word)
+            self._read_diag(pending)
+        return True
+
     def finish(self, reason):
+        session = self.session
         self._end_report(reason)
         if self.session and self.session.configured:
             self.stop_motor()
@@ -575,6 +701,10 @@ class FawDynoPanel(ttk.Frame):
             colour = {"precision_pass": "#167343", "precision_fail": "#ab2424",
                       "precision_unverified": "#996000"}[verdict]
             self.status_label.configure(foreground=colour)
+        if session and session.profile.mode == PLANNED_POSITION and session.start_time is not None:
+            if reason != "final_result":
+                self.status_label.configure(foreground="#996000")
+            self._schedule_diag(session)
         self._report(reason, "event" if passed else "error")
         self.changed()
 

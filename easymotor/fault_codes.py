@@ -2,7 +2,7 @@ import tkinter as tk
 from tkinter import ttk
 
 
-from .i18n import FAULT_TABLES as TABLES
+from .i18n import FAULT_TABLES as TABLES, FAW_DYNO_TEXT
 
 
 def decode(source, value, english=False):
@@ -37,7 +37,8 @@ def show_codes(parent, english, source="CAN Type 2", value=0):
     note = ("FAW position hold trips when tracking error exceeds 5° for 250 ms. "
             "Check load and deceleration. Export diagnostics before reset." if english else
             "FAW 定位保持时，实际角度超前或落后规划角度超过 5° 并持续 250 ms 会停机。请核对负载及减速轨迹，复位前导出诊断包。")
-    ttk.Label(panel, text=note, wraplength=490).grid(row=3, column=0, columnspan=3, pady=10)
+    advice = ttk.Label(panel, wraplength=490)
+    advice.grid(row=3, column=0, columnspan=3, pady=10)
 
     def refresh(*args):
         raw = code.get().strip().lower()
@@ -49,6 +50,13 @@ def show_codes(parent, english, source="CAN Type 2", value=0):
         except ValueError:
             result.configure(text="Invalid code" if english else "请输入十进制或 0x 开头的十六进制值")
             mask = 0
+        warning = ""
+        if channel.get() == "CAN Type 21":
+            if mask & 0x10000:
+                warning = FAW_DYNO_TEXT["overcurrent_advice"][int(english)]
+            elif mask & 0x4000:
+                warning = note
+        advice.configure(text=warning)
         rows.delete(*rows.get_children())
         for bit, label in TABLES[channel.get()].items():
             item = rows.insert("", "end", values=(f"0x{bit:02X}", bit, label[english]))

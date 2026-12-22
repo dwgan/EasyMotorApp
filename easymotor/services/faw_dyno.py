@@ -454,6 +454,9 @@ class DynoSession:
             if self.phase in ("setup", "retry_idle", "pre_enable") and feedback.mode != MODE_RESET:
                 raise RuntimeError("Motor left IDLE during setup")
             if self.phase in ("retry_idle", "pre_enable") and self.send_after is not None:
+                if (self.phase == "pre_enable" and self.profile.motor == FAW
+                        and self.profile.mode in TORQUE and abs(feedback.velocity_rad_s) > 0.05):
+                    raise RuntimeError("shaft_moving")
                 self.idle_at = now
             if self.phase == "enable":
                 self.enable_mode = feedback.mode
