@@ -6,6 +6,7 @@ import struct
 
 from easymotor.protocols.can_motor import parse_fault_report, split_id
 from easymotor.services.speed_trace import PI_READS
+from easymotor.services.performance import READS as PERF_READS
 from easymotor.services.faw_dyno import (
     BOARD_TEMPERATURE, CONTROL_TELEMETRY, FAW, FAW_SHORT_LIMIT, HOLD_MODES, KINDS,
     PLANNED_POSITION, RMS_TELEMETRY, DynoMotor, DynoSession, PollStats, TestProfile,
@@ -288,7 +289,7 @@ class OverloadSession(DynoSession):
             return False
         if self.motion and index not in (STATUS, INHIBIT, *TEMPERATURES, ID_PEAK, IQ_COMMAND):
             return super().receive(frame, now)
-        if index in CONTROL_TELEMETRY or index in RMS_TELEMETRY or index in PI_READS:
+        if index in CONTROL_TELEMETRY or index in RMS_TELEMETRY or index in PI_READS or index in PERF_READS:
             return super().receive(frame, now)
         self.poll_stats[index].received(now, bool(source >> 8))
         value = struct.unpack_from("<" + KINDS[index], frame.data, 4)[0]

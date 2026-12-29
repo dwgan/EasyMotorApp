@@ -34,11 +34,13 @@ from easymotor.controllers import WaveformStore
 from easymotor.features.can_parameters import CanParameterPanel
 from easymotor.features.faw_dyno import FawDynoPanel
 from easymotor.features.speed_pi import SpeedPIPanel
+from easymotor.features.torque_calibration import TorqueCalibration
 from easymotor.features.mit_bench import MitBenchPanel
 from easymotor.can_units import CanUnits
 from easymotor.features.demo import DemoView
 from easymotor.features.update_dialog import UpdateDialog
 from easymotor.i18n import (
+    TORQUE_CALIBRATION_TEXT,
     FAW_DYNO_TEXT,
     DEFAULT_LANGUAGE,
     LocalizedMessageBox,
@@ -752,6 +754,9 @@ class EasyMotorApp(tk.Tk):
                               ("保存并回读", self._save_drive_profile)):
             ttk.Button(profile, text=title, command=action).pack(side=tk.LEFT, padx=3)
 
+        self.profile_kt_source = ttk.Label(profile, foreground=WARNING_TEXT)
+        self.profile_kt_source.pack(side=tk.LEFT, padx=8)
+
         self.speed_pi = SpeedPIPanel(
             self.engineer_overview_tab, self.language_var.get, self._speed_pi_target,
             self._speed_pi_ready, self._update_control_state, self._operation_log,
@@ -1027,6 +1032,11 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor, self._update_control_state, operation_log=self._operation_log,
         )
         self.faw_dyno.on_sample = self._render_dyno_feedback
+        self.torque_calibration = TorqueCalibration(
+            self, self.language_var.get, self._calibration_target,
+            lambda: self._calibration_target() is not None, self._update_control_state,
+        )
+        self.faw_dyno.calibration_button.configure(command=self.torque_calibration.open)
         self.can_tools.add(self.faw_dyno)
         self.can_tools.bind("<<NotebookTabChanged>>", lambda event: self._render_can_feedback(), add="+")
         self.firmware_panel = FirmwareUpdatePanel(
@@ -1145,6 +1155,8 @@ class EasyMotorApp(tk.Tk):
             self.can_tools.tab(self.can_standard, text=FAW_DYNO_TEXT["tab_standard"][int(english)])
             self.can_tools.tab(self.faw_dyno, text=FAW_DYNO_TEXT["tab_dyno"][int(english)])
             self.faw_dyno.refresh_language()
+            self.torque_calibration.refresh_language()
+            self._show_kt_source()
             self._unit_choices()
             self.mit_bench_panel.refresh_language()
             self.can_tools.tab(self.firmware_panel, text=self.firmware_panel.text("tab"))
@@ -1301,7 +1313,7 @@ class EasyMotorApp(tk.Tk):
         return None
 
     def _firmware_operation_idle(self):
-        return (not self._speed_pi_busy() and not self._motor_activity_active() and self.mci_state in (None, 0)
+        return (not self._drive_setup_busy() and not self._motor_activity_active() and self.mci_state in (None, 0)
                 and not self.can_parameter_panel.busy and not self.can_detection_active
                 and self.can_node_change_pending is None)
 
@@ -1334,7 +1346,7 @@ class EasyMotorApp(tk.Tk):
         self._render_can_connection_text()
 
     def start_demo_run(self, direction: int, speed_rpm: int, continuous: bool) -> None:
-        if self._firmware_active() or self._speed_pi_busy():
+        if self._firmware_active() or self._drive_setup_busy():
             return
         other_active = bool(
             self._dyno_active()
@@ -1387,7 +1399,7 @@ class EasyMotorApp(tk.Tk):
 
     def start_interactive_demo(self, mode_name: str) -> None:
         """Start one of the host-side 100 Hz MIT interaction models."""
-        if self._firmware_active() or self._speed_pi_busy():
+        if self._firmware_active() or self._drive_setup_busy():
             return
         try:
             mode = InteractiveDemoMode(mode_name)
@@ -1537,8 +1549,10 @@ class EasyMotorApp(tk.Tk):
             text = tr(language, "unavailable")
         if "speed_pi" in vars(self):
             self.speed_pi.refresh_state()
+        if "torque_calibration" in vars(self):
+            self.torque_calibration.refresh_state()
         activity = (self._motor_activity_active() or self.can_parameter_panel.busy
-                    or self._firmware_active() or self._speed_pi_busy())
+                    or self._firmware_active() or self._drive_setup_busy())
         run_enabled = bool(
             self.connected
             and self.mci_state in (0, 6)
@@ -1608,7 +1622,7 @@ class EasyMotorApp(tk.Tk):
                 elif action == "disable":
                     button.state(["!disabled"])
                 else:
-                    button.state(["disabled"] if dyno_active or self.stop_pending or self._speed_pi_busy()
+                    button.state(["disabled"] if dyno_active or self.stop_pending or self._drive_setup_busy()
                                  else ["!disabled"])
 
     def on_language_changed(self) -> None:
@@ -1975,7 +1989,7 @@ class EasyMotorApp(tk.Tk):
                 "CAN", "Connect the USB-CAN adapter before detecting a device."
             )
             return
-        if self._motor_activity_active() or self.can_parameter_panel.busy or self._speed_pi_busy():
+        if self._motor_activity_active() or self.can_parameter_panel.busy or self._drive_setup_busy():
             messagebox.showwarning(
                 "CAN", "Stop the motor and parameter operations before detection."
             )
@@ -2040,6 +2054,9 @@ class EasyMotorApp(tk.Tk):
             self.faw_dyno.cancel("CAN disconnected")
         self.can_command_refresher.stop()
         self.mit_command_refresher.stop()
+        if "torque_calibration" in vars(self):
+            self.torque_calibration.cancel()
+            self.profile_kt_source.configure(text="")
         if hasattr(self, "profile_values"):
             self.speed_pi.reset()
             self.board_app_version.set("App firmware: —")
@@ -2365,6 +2382,13 @@ class EasyMotorApp(tk.Tk):
                 return
             if self.faw_dyno.receive(frame):
                 return
+        calibration = vars(self).get("torque_calibration")
+        if calibration is not None and calibration.receive(frame):
+            self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
+            if not calibration.busy and calibration.values:
+                self._on_parameter_value(0x7032, calibration.values[0x7032])
+                self._operation_log("event", f"FAW Kt {calibration.status} 0x70B1=0x{calibration.values[0x70B1]:08X}\n")
+            return
         if "speed_pi" in vars(self) and self.speed_pi.receive(frame):
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             return
@@ -2425,6 +2449,9 @@ class EasyMotorApp(tk.Tk):
                     and self.can_transport is not None and node_id != self.can_transport.node_id):
                 return
             first_detection = self.can_uid is None
+            if self.can_uid != uid and "profile_kt_source" in vars(self):
+                self.mit_bench_panel.set_calibrated(None)
+                self.profile_kt_source.configure(text="")
             self.can_uid = uid
             if self.can_transport is not None:
                 self.can_transport.node_id = node_id
@@ -3024,7 +3051,7 @@ class EasyMotorApp(tk.Tk):
             return
         if self.encoder_debug_supported is not True or self.encoder_debug_sync_mode is not None:
             return
-        if self.streaming or self._motor_activity_active() or self.can_parameter_panel.busy or self._speed_pi_busy():
+        if self.streaming or self._motor_activity_active() or self.can_parameter_panel.busy or self._drive_setup_busy():
             messagebox.showwarning(
                 "Encoder debug", "Stop CAN motion and waveform streaming before encoder diagnostics.", parent=self
             )
@@ -3968,8 +3995,8 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
-        if self._speed_pi_busy():
-            self._operation_log("error", "Enable blocked during PI configuration.\n")
+        if self._drive_setup_busy():
+            self._operation_log("error", "Enable blocked during drive setup.\n")
             return False
         if self._dyno_active() or self._firmware_active() or self._firmware_needs_feedback():
             self._operation_log("error", "Enable blocked: dynamometer or firmware session active.")
@@ -4265,6 +4292,8 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor()
 
     def _mit_start_hold(self, command: MitCommand) -> None:
+        if self._drive_setup_busy():
+            raise RuntimeError("Wait for drive setup to finish")
         if self._dyno_active():
             raise RuntimeError("Stop the FAW dynamometer test first")
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
@@ -4389,6 +4418,8 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def stop_motor(self) -> None:
+        if "torque_calibration" in vars(self) and self.torque_calibration.busy:
+            self.torque_calibration.cancel("io")
         if self._firmware_active():
             return
         if self._dyno_active():
@@ -4602,9 +4633,9 @@ class EasyMotorApp(tk.Tk):
             self.log_popup = None
             self.log_popup_text = None
 
-    def _speed_pi_busy(self) -> bool:
-        panel = vars(self).get("speed_pi")
-        return panel is not None and panel.busy
+    def _drive_setup_busy(self) -> bool:
+        return any(panel is not None and panel.busy for panel in
+                   (vars(self).get("speed_pi"), vars(self).get("torque_calibration")))
 
     def _speed_pi_target(self):
         t = self.can_transport
@@ -4616,6 +4647,16 @@ class EasyMotorApp(tk.Tk):
         return None
 
     def _speed_pi_ready(self):
+        calibration = vars(self).get("torque_calibration")
+        return (calibration is None or not calibration.busy) and self._drive_setup_ready()
+
+    def _calibration_target(self):
+        # Recheck IDLE, operation ownership and device identity for every transfer.
+        if self.speed_pi.busy or self.profile_request is not None or not self._drive_setup_ready():
+            return None
+        return self._speed_pi_target()
+
+    def _drive_setup_ready(self):
         feedback = self._last_can_feedback
         return (self._speed_pi_target() is not None and self._parameter_operation_idle()
                 and (feedback is None or (feedback.node_id == self.can_transport.node_id
@@ -4627,7 +4668,8 @@ class EasyMotorApp(tk.Tk):
     def _parameter_connection_ready(self) -> bool:
         return bool(
             self.connected
-            and not self._speed_pi_busy()
+            and not self._drive_setup_busy()
+            and getattr(self.can_transport, "listen_only", False) is not True
             and self.active_interface == "can"
             and self.can_transport is not None
             and self.can_uid is not None
@@ -4681,6 +4723,7 @@ class EasyMotorApp(tk.Tk):
             self.profile_timer = None
         self.profile_queue.clear()
         self.speed_pi.refresh_state()
+        self.torque_calibration.refresh_state()
 
     def _send_profile_read(self, attempt=1):
         self.profile_timer = None
@@ -4713,6 +4756,7 @@ class EasyMotorApp(tk.Tk):
             self.profile_queue.pop(0)
             if not self.profile_queue:
                 self.speed_pi.refresh_state()
+                self.torque_calibration.refresh_state()
             self.profile_timer = self.after(5, self._send_profile_read)
 
     def _read_drive_profile(self) -> None:
@@ -4728,6 +4772,7 @@ class EasyMotorApp(tk.Tk):
             return
         self.profile_queue = [0x7054, 0x7050, 0x7051, 0x7052, 0x7053]
         self.speed_pi.refresh_state()
+        self.torque_calibration.refresh_state()
         self._send_profile_read()
 
     def _default_drive_profile(self) -> None:
@@ -4792,12 +4837,21 @@ class EasyMotorApp(tk.Tk):
             word = (base & ~1) | choice
         t = self.can_transport
         self.profile_request = word
+        self.torque_calibration.refresh_state()
         try:
             t.send(build_parameter_write(0x7051, word, t.node_id, t.host_id))
             t.send(build_parameter_read(0x7051, t.node_id, t.host_id))
             self.profile_status.set("等待 Flash 回读")
         except (ValueError, RuntimeError, OSError) as exc:
             self.profile_status.set(str(exc))
+
+    def _show_kt_source(self):
+        if "profile_kt_source" not in vars(self):
+            return
+        note = ""
+        if self.connected and self.can_uid is not None and self.mit_bench_panel.calibrated is True:
+            note = TORQUE_CALIBRATION_TEXT["override"][self.language_var.get() == "en"]
+        self.profile_kt_source.configure(text=note)
 
     def _on_parameter_value(self, index: int, value: int | float) -> None:
         self._finish_profile_read(index)
@@ -4844,6 +4898,7 @@ class EasyMotorApp(tk.Tk):
                 if saved != self.profile_request:
                     status += "   保存未通过，请核对停机状态和参数"
                 self.profile_request = None
+                self.torque_calibration.refresh_state()
             self.profile_status.set(status)
             return
         if index == 0x3005:
@@ -4852,6 +4907,7 @@ class EasyMotorApp(tk.Tk):
             self.motor_temperature_c = float(value) / 10.0
         elif index == 0x7032:
             self.mit_bench_panel.set_calibrated(bool(value))
+            self._show_kt_source()
             return
         elif index == 0x7033:
             self.rotor_alignment_valid = bool(value)
@@ -4909,9 +4965,10 @@ class EasyMotorApp(tk.Tk):
             speed = self.can_units.from_rad_s(feedback.velocity_rad_s)
             if session and session.velocity is not None:
                 speed = self.can_units.from_rpm(session.velocity / session.profile.motor.ratio)
+            reported = f"{feedback.torque_nm:.3f} Nm" if session and session.calibrated else "—"
             self.can_feedback_var.set(
                 f"mode={feedback.mode} faults=0x{feedback.faults:02X}  {label}={value}  "
-                f"{panel._t('output_rate')}={speed:.3f} {self.can_units.speed}  Type2 T={feedback.torque_nm:.3f} Nm")
+                f"{panel._t('output_rate')}={speed:.3f} {self.can_units.speed}  Type2 T(est)={reported}")
             return
         label = FAW_DYNO_TEXT["protocol_position"][int(self.language_var.get() == "en")]
         motion = self.can_units.feedback(feedback).replace("pos=", label + "=")
@@ -4938,7 +4995,8 @@ class EasyMotorApp(tk.Tk):
                 and not self.start_waiting
                 and not self.stop_pending
             ):
-                if self.profile_queue or self._speed_pi_busy():
+                if (self.profile_queue or self._drive_setup_busy()
+                        or getattr(transport, "listen_only", False) is True):
                     return
                 indices = (0x3005, 0x3006, 0x7032, 0x7033, 0x7029)
                 if self.mci_state == 6:
