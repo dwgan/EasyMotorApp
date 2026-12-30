@@ -5,6 +5,7 @@ import math
 import struct
 
 from easymotor.services.speed_trace import PI_READS, SpeedTrace, IQ_PER_CODE
+from easymotor.services.speed_steps import SPEED_STEP, normalize_steps, validate_speed_steps
 from easymotor.services.performance import PerformanceTrace, READS as PERF_READS
 
 from easymotor.protocols.can_motor import (
@@ -12,7 +13,7 @@ from easymotor.protocols.can_motor import (
     build_mit_control, make_id, parse_feedback, split_id,
 )
 
-SPEED = ("speed", "speed_track")
+SPEED = ("speed", "speed_track", SPEED_STEP)
 TORQUE = ("torque", "torque_track")
 ROTATING_IQ = "rotating_iq"
 IQ_CAPABILITY = 0x49510101
@@ -133,6 +134,12 @@ class TestProfile:
     position_acceleration_rad_s2: float = math.radians(10)
     high_current: bool = False
     iq_slew: float = 1.0
+    steps: tuple[tuple[int, float], ...] = ()
+
+    def __post_init__(self):
+        if self.mode == SPEED_STEP:
+            # Freeze the editor's inputs so later edits cannot change a live run.
+            object.__setattr__(self, "steps", tuple(normalize_steps(self.steps)))
 
     @property
     def window_ms(self):
@@ -141,7 +148,7 @@ class TestProfile:
 
     def validate(self):
         rotating = self.mode == ROTATING_IQ
-        if self.mode not in MODES and not rotating:
+        if self.mode not in (*MODES, ROTATING_IQ, SPEED_STEP):
             raise ValueError("Unknown test mode")
         def check(value, low, high, label):
             if not math.isfinite(value) or not low <= value <= high:
@@ -157,7 +164,7 @@ class TestProfile:
         multiplier = 1 if locked else math.sqrt(2)
         normal_limit = self.motor.current_limit(self.mode) * multiplier
         if self.high_current:
-            if self.motor != FAW or self.mode == "speed":
+            if self.motor != FAW or self.mode in ("speed", SPEED_STEP):
                 raise ValueError("high_firmware")
             if not normal_limit < self.peak_cap <= FAW_SHORT_LIMIT * multiplier:
                 raise ValueError("high_limit_range")
@@ -181,6 +188,10 @@ class TestProfile:
             check(self.acceleration, 1, self.motor.max_acceleration, "Motor rpm/s")
             if int(self.acceleration) != self.acceleration:
                 raise ValueError("Motor rpm/s must be an integer")
+        if self.mode == SPEED_STEP:
+            steps = validate_speed_steps(self.steps, self.motor, self.acceleration)
+            if abs(math.fsum(seconds for _, seconds in steps) - self.duration) > 1e-6:
+                raise ValueError("speed_step_total_mismatch")
         if self.mode == PLANNED_POSITION:
             if self.motor != FAW:
                 raise ValueError("FAW position firmware required")
@@ -208,7 +219,23 @@ class TestProfile:
             cruise = f32(f32(travel - distance) / speed)
         return math.ceil(f32(1000 * f32(2 * ramp + cruise)))
 
+    def step_info(self, elapsed):
+        """Use the same RUN-relative clock for speed changes and UI progress."""
+        if self.mode != SPEED_STEP or not self.steps:
+            return None
+        elapsed = min(max(elapsed, 0.0), self.duration)
+        start = 0.0
+        for index, (rpm, seconds) in enumerate(self.steps, 1):
+            end = start + seconds
+            if elapsed < end or index == len(self.steps):
+                return dict(index=index, count=len(self.steps), motor_rpm=rpm,
+                            step_elapsed=min(elapsed, end) - start, step_duration=seconds,
+                            total_elapsed=elapsed, total_duration=self.duration)
+            start = end
+
     def setpoint(self, elapsed):
+        if self.mode == SPEED_STEP:
+            return self.step_info(elapsed)["motor_rpm"]
         if self.mode not in TRACKING:
             return self.target
         phase = (elapsed % self.period) / self.period
@@ -623,7 +650,8 @@ class DynoSession:
         return False
 
     def _requires_standstill(self):
-        return self.profile.mode in TORQUE or self.profile.mode == ROTATING_IQ
+        return self.profile.mode == SPEED_STEP or (
+            self.profile.motor == FAW and self.profile.mode in (*TORQUE, ROTATING_IQ))
 
     def rms(self, now):
         return tuple(self.phase_rms.get(i) if now - self.last_param.get(i, -1e9) <= 0.75 else None
@@ -641,9 +669,9 @@ class DynoSession:
             if self.phase in ("setup", "review", "retry_idle", "pre_enable") and feedback.mode != MODE_RESET:
                 raise RuntimeError("Motor left IDLE during setup")
             if self.phase in ("retry_idle", "pre_enable") and self.send_after is not None:
-                if (self.phase == "pre_enable" and self.profile.motor == FAW
-                        and self._requires_standstill() and abs(feedback.velocity_rad_s) > 0.05):
-                    raise RuntimeError("shaft_moving")
+                if (self.phase == "pre_enable" and self._requires_standstill()
+                        and abs(feedback.velocity_rad_s) > 0.05):
+                    raise RuntimeError("speed_step_moving" if self.profile.mode == SPEED_STEP else "shaft_moving")
                 self.idle_at = now
             if self.phase == "enable":
                 self.enable_mode = feedback.mode

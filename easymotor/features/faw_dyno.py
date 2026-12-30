@@ -16,7 +16,12 @@ from uuid import uuid4
 import zipfile
 
 from easymotor.can_units import CanUnits, convert_entry
+from easymotor.features.dyno_graph import DynoGraph
 from easymotor.i18n import FAW_DYNO_TEXT as LABELS
+from easymotor.services.speed_steps import (
+    MAX_STEPS, MAX_STEP_TOTAL, SPEED_STEP, SpeedStepError, read_speed_steps,
+    validate_speed_steps, write_speed_steps_template,
+)
 from easymotor.protocols.can_motor import format_frame, split_id
 from easymotor.version import __version__
 from easymotor.features.performance_panel import PerformancePanel
@@ -110,42 +115,89 @@ class FawDynoPanel(ttk.Frame):
         self._settings = {}
         self.fields = {}
         self.motor = FAW
-        self.motor_label = ttk.Label(self)
+        self.steps = []
+        self.step_error = ""
+        self._steps_valid = False
+        self._graph_pending = False
+        self.step_speed = tk.StringVar(value="0")
+        self.step_duration = tk.StringVar(value="1")
+        controls = self._make_controls()
+        self.motor_label = ttk.Label(controls)
         self.motor_label.grid(row=0, column=2, sticky="w")
-        self.motor_combo = ttk.Combobox(self, state="readonly", width=12,
+        model_actions = ttk.Frame(controls)
+        model_actions.grid(row=0, column=3, sticky="w")
+        self.motor_combo = ttk.Combobox(model_actions, state="readonly", width=8,
                                        values=[motor.name for motor in DYNO_MOTORS])
-        self.motor_combo.grid(row=0, column=3, sticky="ew")
+        self.motor_combo.pack(side="left")
+        self.graph_button = ttk.Button(model_actions, command=self._toggle_graph)
+        self.graph_button.pack(side="left", padx=(8, 0))
         self.motor_combo.current(0)
         self.motor_combo.bind("<<ComboboxSelected>>", self._select_motor)
-        self.mode_label = ttk.Label(self)
+        self.mode_label = ttk.Label(controls)
         self.mode_label.grid(row=0, column=0, sticky="w")
-        self.combo = ttk.Combobox(self, state="readonly", width=25)
+        self.combo = ttk.Combobox(controls, state="readonly", width=25)
         self.combo.grid(row=0, column=1, sticky="ew")
         self.combo.bind("<<ComboboxSelected>>", self._select_mode)
-        ttk.Label(self, textvariable=self.hint, wraplength=640).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 8))
+        ttk.Label(controls, textvariable=self.hint, wraplength=640).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 8))
         defaults = {"target": "0", "second": "0", "period": "2", "duration": "1",
                     "cap": "1", "acceleration": "300", "kp": "1", "kd": "0",
                     "position_speed": "15", "position_acceleration": "30", "iq_slew": "1"}
         for i, (key, default) in enumerate(defaults.items()):
             row, col = 2 + i // 2, (i % 2) * 2
-            self.labels[key] = ttk.Label(self)
+            self.labels[key] = ttk.Label(controls, wraplength=180)
             self.labels[key].grid(row=row, column=col, padx=(0 if col == 0 else 20, 8), pady=4, sticky="w")
             self.fields[key] = tk.StringVar(value=default)
-            self.entries[key] = ttk.Entry(self, textvariable=self.fields[key], width=18)
+            self.entries[key] = ttk.Entry(controls, textvariable=self.fields[key], width=18)
             self.entries[key].grid(row=row, column=col+1, sticky="ew")
         self.fields["overload_speed"] = tk.StringVar(value="0")
-        self.entries["overload_speed"] = ttk.Entry(self, textvariable=self.fields["overload_speed"], width=18)
+        self.entries["overload_speed"] = ttk.Entry(controls, textvariable=self.fields["overload_speed"], width=18)
         self.entries["overload_speed"].grid(row=3, column=1, sticky="ew")
-        self.labels["overload_speed"] = ttk.Label(self)
+        self.labels["overload_speed"] = ttk.Label(controls)
         self.labels["overload_speed"].grid(row=3, column=0, padx=(0, 8), pady=4, sticky="w")
+        self.steps_frame = ttk.Frame(controls)
+        self.steps_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(2, 2))
+        self.steps_frame.columnconfigure(0, weight=1)
+        step_form = ttk.Frame(self.steps_frame)
+        step_form.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.steps_speed_label = ttk.Label(step_form)
+        self.steps_speed_label.grid(row=0, column=0, padx=(0, 6), sticky="w")
+        self.steps_speed_entry = ttk.Entry(step_form, textvariable=self.step_speed, width=10)
+        self.steps_speed_entry.grid(row=0, column=1, padx=(0, 12), sticky="w")
+        self.steps_duration_label = ttk.Label(step_form)
+        self.steps_duration_label.grid(row=0, column=2, padx=(0, 6), sticky="w")
+        self.steps_duration_entry = ttk.Entry(step_form, textvariable=self.step_duration, width=8)
+        self.steps_duration_entry.grid(row=0, column=3, padx=(0, 12), sticky="w")
+        self.step_add_button = ttk.Button(step_form, command=self.add_step)
+        self.step_add_button.grid(row=0, column=4, sticky="w")
+        self.steps_speed_entry.bind("<Return>", lambda _event: self.add_step())
+        self.steps_duration_entry.bind("<Return>", lambda _event: self.add_step())
+        self.steps_tree = ttk.Treeview(self.steps_frame, columns=("index", "speed", "duration"),
+                                       show="headings", height=3, selectmode="extended")
+        self.steps_tree.column("index", width=36, minwidth=30, anchor="center", stretch=False)
+        self.steps_tree.column("speed", width=110, minwidth=70, anchor="e")
+        self.steps_tree.column("duration", width=100, minwidth=70, anchor="e")
+        self.steps_tree.grid(row=1, column=0, sticky="ew", pady=(4, 4))
+        step_scroll = ttk.Scrollbar(self.steps_frame, orient="vertical", command=self.steps_tree.yview)
+        step_scroll.grid(row=1, column=1, sticky="ns", pady=(4, 4))
+        self.steps_tree.configure(yscrollcommand=step_scroll.set)
+        self.steps_tree.bind("<Delete>", lambda _event: self.remove_steps())
+        step_buttons = ttk.Frame(self.steps_frame)
+        step_buttons.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.step_buttons = {}
+        for index, (key, command) in enumerate((
+                ("speed_step_remove", self.remove_steps), ("speed_step_clear", self.clear_steps),
+                ("speed_step_import", self.import_steps), ("speed_step_template", self.export_step_template))):
+            button = ttk.Button(step_buttons, command=command)
+            button.grid(row=0, column=index, padx=(0, 8))
+            self.step_buttons[key] = button
         self.confirmed = tk.BooleanVar(value=False)
-        self.confirm = ttk.Checkbutton(self, variable=self.confirmed, command=self._enabled_state)
+        self.confirm = ttk.Checkbutton(controls, variable=self.confirmed, command=self._enabled_state)
         self.confirm.grid(row=7, column=0, columnspan=4, sticky="w")
-        self.preview = ttk.Label(self, foreground="#996000", wraplength=740)
+        self.preview = ttk.Label(controls, foreground="#996000", wraplength=740)
         self.preview.grid(row=8, column=0, columnspan=4, sticky="w")
-        self.apply_speed_button = ttk.Button(self, command=self.apply_speed)
+        self.apply_speed_button = ttk.Button(controls, command=self.apply_speed)
         self.apply_speed_button.grid(row=2, column=2, columnspan=2, sticky="w", padx=20)
-        buttons = ttk.Frame(self)
+        buttons = self.action_bar = ttk.Frame(controls)
         buttons.grid(row=9, column=0, columnspan=4, sticky="w", pady=8)
         self.buttons = {}
         for i, (key, fn) in enumerate((("start", self.start), ("stop", self.stop_motor),
@@ -155,7 +207,7 @@ class FawDynoPanel(ttk.Frame):
             self.buttons[key].grid(row=0, column=i, padx=(0, 8))
         self.buttons["load_once"] = ttk.Button(buttons, command=self._load_once)
         self.buttons["load_once"].grid(row=0, column=5, padx=(0, 8))
-        self.status_label = ttk.Label(self, textvariable=self.status, wraplength=660)
+        self.status_label = ttk.Label(controls, textvariable=self.status, wraplength=660)
         self.status_label.grid(row=10, column=0, columnspan=4, sticky="w")
         self._diag_pending = None
         self.on_sample = None
@@ -172,21 +224,105 @@ class FawDynoPanel(ttk.Frame):
         self.kt_note.grid(row=2, column=0, columnspan=6, sticky="w")
         self.kt_note.grid_remove()
         self.timing = tk.StringVar()
-        ttk.Label(self, textvariable=self.timing, wraplength=780).grid(
+        ttk.Label(controls, textvariable=self.timing, wraplength=780).grid(
             row=15, column=0, columnspan=4, sticky="w")
         self.pi_text = tk.StringVar()
         self.last_pi_row = None
-        self.pi_label = ttk.Label(self, textvariable=self.pi_text, wraplength=780)
+        self.pi_label = ttk.Label(controls, textvariable=self.pi_text, wraplength=780)
         self.pi_label.grid(row=16, column=0, columnspan=4, sticky="w")
         self.quality = tk.StringVar()
-        ttk.Label(self, textvariable=self.quality).grid(row=14, column=0, columnspan=4, sticky="w")
-        self.value_label = ttk.Label(self)
+        ttk.Label(controls, textvariable=self.quality).grid(row=14, column=0, columnspan=4, sticky="w")
+        self.value_label = ttk.Label(controls)
         self.value_label.grid(row=11, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Label(self, textvariable=self.values).grid(row=12, column=0, columnspan=4, sticky="w")
-        ttk.Label(self, textvariable=self.rms_text).grid(row=13, column=0, columnspan=4, sticky="w")
+        ttk.Label(controls, textvariable=self.values).grid(row=12, column=0, columnspan=4, sticky="w")
+        ttk.Label(controls, textvariable=self.rms_text).grid(row=13, column=0, columnspan=4, sticky="w")
         for key, field in self.fields.items():
             field.trace_add("write", self._cap_changed if key == "cap" else self._pulse_preview)
+        for child in controls.winfo_children():
+            if isinstance(child, ttk.Label):
+                child.bind("<MouseWheel>", self._scroll_controls)
+        self.graph = DynoGraph(self, self._t, lambda: self.rows, self._graph_sample,
+                               lambda: (self.rows[-1][1] if self.rows else self.mode, self.units))
+        self.graph_detached = False
+        self._dock_command = self.register(self._close_graph)
+        self.bind("<Configure>", self._layout_dyno, add="+")
+        controls.bind("<Configure>", self._layout_dyno, add="+")
         self.refresh_language()
+
+    def _make_controls(self):
+        # Keep the step editor and control buttons reachable on short displays.
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(2, weight=1)
+        style = ttk.Style(self)
+        self.controls_view = tk.Canvas(self, borderwidth=0, highlightthickness=0,
+                                       background=style.lookup("TFrame", "background") or "#f4f7fa",
+                                       width=1, height=1)
+        self.controls_view.grid(row=0, column=0, sticky="nsew")
+        self.vscroll = ttk.Scrollbar(self, command=self.controls_view.yview)
+        self.hscroll = ttk.Scrollbar(self, orient="horizontal", command=self.controls_view.xview)
+        self.controls_view.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.hscroll.set)
+        self.controls = ttk.Frame(self.controls_view)
+        self.controls_view.create_window(0, 0, anchor="nw", window=self.controls)
+        self.controls_view.bind("<MouseWheel>", self._scroll_controls)
+        self.controls.bind("<MouseWheel>", self._scroll_controls)
+        return self.controls
+
+    def _scroll_controls(self, event):
+        if self.vscroll.winfo_ismapped():
+            self.controls_view.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def _layout_dyno(self, event=None):
+        width = self.winfo_width() - 24
+        height = self.winfo_height() - 24
+        if width <= 1 or height <= 1:
+            return
+        cw, ch = self.controls.winfo_reqwidth(), self.controls.winfo_reqheight()
+        if ch > height or (cw > width and ch > height - self.hscroll.winfo_reqheight()):
+            self.vscroll.grid(row=0, column=1, sticky="ns")
+            width -= self.vscroll.winfo_reqwidth()
+        else:
+            self.vscroll.grid_remove()
+        if cw > width:
+            self.hscroll.grid(row=1, column=0, sticky="ew")
+        else:
+            self.hscroll.grid_remove()
+        self.controls_view.configure(width=max(1, min(width, cw)), scrollregion=(0, 0, cw, ch))
+        if not self.graph_detached:
+            if width - cw >= 480 and height >= 410:
+                if not self.graph.winfo_manager():
+                    self.graph.grid(row=0, column=2, sticky="nsew", padx=(14, 0))
+                    self.graph.refresh()
+            elif self.graph.winfo_manager() == "grid":
+                self.graph.grid_remove()
+
+    def _toggle_graph(self):
+        if self.graph_detached:
+            self._close_graph()
+        else:
+            self._open_graph()
+
+    def _open_graph(self):
+        if self.graph_detached:
+            self.graph.lift()
+            return
+        # Reuse the same Tk frame, sample cache, zoom, selections and cursors.
+        self.graph.grid_remove()
+        self.tk.call("wm", "manage", self.graph)
+        self.graph_detached = True
+        self.tk.call("wm", "title", self.graph, self._t("graph_title"))
+        self.tk.call("wm", "geometry", self.graph, "960x660")
+        self.tk.call("wm", "minsize", self.graph, 480, 460)
+        self.tk.call("wm", "protocol", self.graph, "WM_DELETE_WINDOW", self._dock_command)
+        self.graph_button.configure(text=self._t("graph_dock"))
+        self.graph.refresh()
+
+    def _close_graph(self):
+        if not self.graph_detached:
+            return
+        self.tk.call("wm", "forget", self.graph)
+        self.graph_detached = False
+        self.graph_button.configure(text=self._t("graph_popout"))
+        self._layout_dyno()
 
     def _t(self, key):
         if self.units is CanUnits.SI and key + "_si" in LABELS:
@@ -198,6 +334,7 @@ class FawDynoPanel(ttk.Frame):
             return
         for key in ("position_speed", "position_acceleration", "overload_speed"):
             convert_entry(self.fields[key], self.units.to_rpm, units.from_rpm)
+        convert_entry(self.step_speed, self.units.to_rpm, units.from_rpm)
         convert_entry(self.fields["acceleration"], self._speed_ramp, units.from_rpm)
         for key in ("target", "second"):
             if self.mode in SPEED:
@@ -309,7 +446,12 @@ class FawDynoPanel(ttk.Frame):
             return result + "\n" + self._t("precision_stats").format(
                 peak=f"{peak:.{digits}f}", mean=f"{mean:+.{digits}f}",
                 span=f"{span:.{digits}f}", unit=self.units.angle)
-        return self._t(key).format(limit=self._max_cap()) if key in LABELS else key
+        if key not in LABELS:
+            return key
+        limit = {"speed_step_limit": MAX_STEPS, "speed_step_total": int(MAX_STEP_TOTAL),
+                 "speed_step_acceleration": self.motor.max_acceleration,
+                 "speed_step_speed_range": self.motor.max_rpm}.get(key, self._max_cap())
+        return self._t(key).format(limit=limit)
 
     def _report(self, key, kind, detail=""):
         self.status_key = key
@@ -319,15 +461,19 @@ class FawDynoPanel(ttk.Frame):
             self.operation_log(kind, f"{self.motor.name}: {message}{detail}\n")
 
     def _available_modes(self):
-        return (*MODES, OVERLOAD, ROTATING_IQ) if self.motor == FAW else tuple(mode for mode in MODES if mode != PLANNED_POSITION)
+        if self.motor == FAW:
+            return (*MODES, OVERLOAD, ROTATING_IQ, SPEED_STEP)
+        return tuple(mode for mode in (*MODES, SPEED_STEP) if mode != PLANNED_POSITION)
 
     def _max_cap(self):
+        if self.mode == SPEED_STEP:
+            return self.motor.current_limit(SPEED_STEP)
         if self.mode == ROTATING_IQ:
             return self.motor.phase_rms
         return FAW_SHORT_LIMIT if self.motor == FAW else self.motor.current_limit(self.mode)
 
     def _high_limit(self):
-        if self.motor != FAW or self.mode in (OVERLOAD, ROTATING_IQ):
+        if self.motor != FAW or self.mode in (OVERLOAD, ROTATING_IQ, SPEED_STEP):
             return False
         try:
             return self.motor.current_limit(self.mode) < float(self.fields["cap"].get()) <= FAW_SHORT_LIMIT
@@ -340,6 +486,9 @@ class FawDynoPanel(ttk.Frame):
             self.refresh_language()
 
     def _pulse_preview(self, *args):
+        if self.mode == SPEED_STEP:
+            self._render_step_preview()
+            return
         high = self._high_limit()
         if self.mode != OVERLOAD and not high:
             return
@@ -379,6 +528,199 @@ class FawDynoPanel(ttk.Frame):
             return
         self.preview.configure(text=self._t("overload_preview").format(output=output, unit=self.units.speed, peak=peak))
 
+    def _step_error_text(self, error):
+        if isinstance(error, SpeedStepError):
+            values = dict(error.params)
+            if error.key == "speed_step_ramp_time" and "minimum" in values:
+                return self._t("speed_step_ramp_detail").format(**values)
+            if error.key == "speed_step_speed_range":
+                values["limit"] = self.motor.max_rpm
+            elif error.key == "speed_step_limit":
+                values["limit"] = MAX_STEPS
+            elif error.key == "speed_step_total":
+                values["limit"] = int(MAX_STEP_TOTAL)
+            if error.key in LABELS:
+                try:
+                    return self._t(error.key).format(**values)
+                except (KeyError, ValueError):
+                    return self._t(error.key)
+        return self._status_text(str(error))
+
+    def _manual_step(self):
+        try:
+            speed = self.units.to_rpm(float(self.step_speed.get().strip()))
+            duration = float(self.step_duration.get().strip())
+        except (ValueError, OverflowError):
+            raise SpeedStepError("speed_step_format") from None
+        if not (math.isfinite(speed) and math.isfinite(duration)):
+            raise SpeedStepError("speed_step_format")
+        return validate_speed_steps((*self.steps, (speed, duration)), self.motor)[-1]
+
+    def add_step(self):
+        if self.session is not None:
+            return
+        try:
+            step = self._manual_step()
+        except (SpeedStepError, ValueError, OverflowError) as exc:
+            self.step_error = self._step_error_text(exc)
+            self._render_step_preview()
+            self._enabled_state()
+            return
+        self.steps.append(step)
+        self.step_error = ""
+        self._render_steps()
+        self._render_step_preview()
+        children = self.steps_tree.get_children()
+        if children:
+            self.steps_tree.selection_set(children[-1])
+            self.steps_tree.see(children[-1])
+        self._enabled_state()
+
+    def remove_steps(self):
+        if self.session is not None:
+            return
+        selection = self.steps_tree.selection()
+        if not selection:
+            return
+        indices = sorted((self.steps_tree.index(item) for item in selection), reverse=True)
+        for index in indices:
+            if 0 <= index < len(self.steps):
+                self.steps.pop(index)
+        self.step_error = ""
+        self._render_steps()
+        self._render_step_preview()
+        self._enabled_state()
+
+    def clear_steps(self):
+        if self.session is not None:
+            return
+        self.steps.clear()
+        self.step_error = ""
+        self._render_steps()
+        self._render_step_preview()
+        self._enabled_state()
+
+    def _render_steps(self):
+        tree = getattr(self, "steps_tree", None)
+        if tree is None:
+            return
+        tree.delete(*tree.get_children())
+        for index, (rpm, duration) in enumerate(getattr(self, "steps", ()), 1):
+            tree.insert("", "end", values=(index, f"{self.units.from_rpm(rpm):.6g}", f"{duration:.6g}"))
+
+    def _render_step_preview(self):
+        if getattr(self, "preview", None) is None or self.mode != SPEED_STEP:
+            return
+        self._steps_valid = False
+        self.buttons["start"].configure(state="disabled")
+        if self.step_error:
+            self.preview.configure(text=self._t("speed_step_preview_bad").format(detail=self.step_error))
+            return
+        if not self.steps:
+            self.preview.configure(text=self._t("speed_step_preview_empty"))
+            return
+        try:
+            try:
+                acceleration = self._input("acceleration")
+            except (ValueError, OverflowError):
+                raise SpeedStepError("speed_step_acceleration", limit=self.motor.max_acceleration) from None
+            steps = validate_speed_steps(self.steps, self.motor, acceleration)
+            try:
+                cap = self._input("cap")
+            except (ValueError, OverflowError):
+                cap = math.nan
+            if not MIN_IQ <= cap * math.sqrt(2) or not cap <= self._max_cap():
+                raise SpeedStepError("phase_cap_invalid", limit=self._max_cap())
+        except (SpeedStepError, ValueError, OverflowError, KeyError) as exc:
+            self.preview.configure(text=self._t("speed_step_preview_bad").format(
+                detail=self._step_error_text(exc)))
+            return
+        self._steps_valid = True
+        if self.session is None:
+            self.buttons["start"].configure(state="normal")
+        total = math.fsum(duration for _, duration in steps)
+        high = max(rpm for rpm, _ in steps)
+        low = min(rpm for rpm, _ in steps)
+        shown = lambda rpm: f"{self.units.from_rpm(rpm):.6g} {self.units.speed}"
+        self.preview.configure(text=self._t("speed_step_preview").format(
+            count=len(steps), total=total, high=shown(high), low=shown(low), cap=cap, limit=self._max_cap()))
+
+    def import_steps(self):
+        if self.session is not None:
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title=self._t("speed_step_import"),
+            filetypes=[("Excel", "*.xlsx")])
+        if not path or self.session is not None:
+            return
+        try:
+            steps = read_speed_steps(path, self.motor)
+        except SpeedStepError as exc:
+            message = self._step_error_text(exc)
+            self.step_error = message
+            self._render_step_preview()
+            self._enabled_state()
+            messagebox.showerror(self._t("speed_step_import"), message, parent=self)
+            return
+        self.steps = list(steps)
+        self.step_error = ""
+        self._render_steps()
+        self._render_step_preview()
+        total = math.fsum(duration for _, duration in steps)
+        message = self._t("step_excel_imported").format(count=len(steps), total=total)
+        self.status.set(message)
+        if self.operation_log is not None:
+            self.operation_log("event", f"{self.motor.name}: {message}\n")
+        self._enabled_state()
+
+    def export_step_template(self):
+        if self.session is not None:
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=self, title=self._t("speed_step_template"),
+            defaultextension=".xlsx", initialfile="speed_steps_template.xlsx",
+            filetypes=[("Excel", "*.xlsx")])
+        if not dest:
+            return
+        try:
+            write_speed_steps_template(dest)
+        except OSError as exc:
+            messagebox.showerror(self._t("speed_step_template"), str(exc), parent=self)
+            return
+        message = self._t("step_excel_template_saved")
+        if self.operation_log is not None:
+            self.operation_log("event", f"{self.motor.name}: {message}\n")
+        messagebox.showinfo(self._t("speed_step_template"), message, parent=self)
+
+    def _render_step_progress(self, session, elapsed):
+        info = session.profile.step_info(elapsed)
+        if info is None:
+            return
+        self.timing.set(self._t("speed_step_progress").format(
+            index=info["index"], count=info["count"],
+            target=self.units.from_rpm(info["motor_rpm"]), unit=self.units.speed,
+            step_elapsed=info["step_elapsed"], step_duration=info["step_duration"],
+            total_elapsed=info["total_elapsed"], total_duration=info["total_duration"]))
+
+    def _graph_sample(self, row):
+        elapsed, mode, target, velocity, iq, torque, position, *rest = self._converted(row[:len(CSV_HEADER)])
+        rms = rest[:3]
+        board = rest[3] if len(rest) > 3 else None
+        values = {
+            "speed": velocity, "target": target, "iq": iq, "torque": torque,
+            "position": position,
+            "u": rms[0] if len(rms) > 0 else None,
+            "v": rms[1] if len(rms) > 1 else None,
+            "w": rms[2] if len(rms) > 2 else None,
+            "ntc": board,
+        }
+        units = {
+            "speed": self.units.speed, "target": "Apeak" if mode == "locked" else self._target_unit(mode),
+            "iq": "Apeak", "torque": "N·m", "position": self.units.angle,
+            "u": "Arms", "v": "Arms", "w": "Arms", "ntc": "°C",
+        }
+        return elapsed, values, units
+
     def _load_once(self):
         session = self.session
         if not isinstance(session, OverloadSession):
@@ -412,7 +754,7 @@ class FawDynoPanel(ttk.Frame):
         self._select_mode(restore=True)
 
     def use_max_cap(self):
-        if self.session is None and self.mode != OVERLOAD:
+        if self.session is None and self.mode not in (OVERLOAD, SPEED_STEP):
             cap = self._max_cap()
             self.fields["cap"].set(f"{cap:g}")
 
@@ -420,6 +762,8 @@ class FawDynoPanel(ttk.Frame):
         if not restore:
             self._remember_settings()
         self.mode = self._available_modes()[self.combo.current()]
+        self.controls_view.yview_moveto(0)
+        self.controls_view.xview_moveto(0)
         self.kt_note.grid_remove()
         if self.report and self.mode != self.report["mode"] and OVERLOAD in (self.mode, self.report["mode"]):
             # Do not present the previous mode's data under different units.
@@ -449,6 +793,9 @@ class FawDynoPanel(ttk.Frame):
 
     def refresh_language(self):
         self.performance.refresh_language()
+        self.graph_button.configure(text=self._t("graph_dock" if self.graph_detached else "graph_popout"))
+        if self.graph_detached:
+            self.tk.call("wm", "title", self.graph, self._t("graph_title"))
         self.performance_button.configure(text=self._t("performance"))
         self.calibration_button.configure(text=self._t("calibrate_kt"))
         self.review_button.configure(text=self._t("review_confirm"))
@@ -465,7 +812,10 @@ class FawDynoPanel(ttk.Frame):
         pulse = mode == OVERLOAD
         high = self._high_limit()
         speed_window = high and mode == "speed"
-        if pulse:
+        step = mode == SPEED_STEP
+        if step:
+            explanation = self._t("speed_step_help").format(limit=self._max_cap())
+        elif pulse:
             explanation = self._t("overload_help")
         elif mode == ROTATING_IQ:
             explanation = self._t("iq_help")
@@ -481,15 +831,30 @@ class FawDynoPanel(ttk.Frame):
             explanation += "\n" + self._t("high_available" if self.motor == FAW else "phase_trip_note")
         self.hint.set(explanation)
         self.confirm.configure(text=self._t("high_confirm" if high else "overload_confirm"))
+        self.steps_frame.grid() if step else self.steps_frame.grid_remove()
+        # Keep Start and Stop above the variable-height list on short displays.
+        self.action_bar.grid_configure(row=5 if step else 9, pady=3 if step else 8)
+        self.status_label.grid_configure(row=6 if step else 10)
+        self.preview.grid_configure(row=3 if step else 8)
         for widget in (self.preview, self.confirm):
-            widget.grid() if pulse or high else widget.grid_remove()
+            widget.grid() if pulse or high or (step and widget is self.preview) else widget.grid_remove()
         self.buttons["load_once"].grid() if pulse or speed_window else self.buttons["load_once"].grid_remove()
-        self.buttons["max_cap"].grid_remove() if pulse else self.buttons["max_cap"].grid()
+        self.buttons["max_cap"].grid_remove() if pulse or step else self.buttons["max_cap"].grid()
+        self.steps_speed_label.configure(text=self._t("speed_step_speed"))
+        self.steps_duration_label.configure(text=self._t("speed_step_duration"))
+        self.step_add_button.configure(text=self._t("speed_step_add"))
+        self.steps_tree.heading("index", text=self._t("speed_step_col_no"))
+        self.steps_tree.heading("speed", text=self._t("speed_step_col_speed"))
+        self.steps_tree.heading("duration", text=self._t("speed_step_col_duration"))
+        for key, button in self.step_buttons.items():
+            button.configure(text=self._t(key))
+        self._render_steps()
         self._pulse_preview()
         for key, label in self.labels.items():
             visible = not (key == "overload_speed" and not pulse
                            or key == "iq_slew" and mode != ROTATING_IQ
                            or key == "cap" and pulse
+                           or step and key not in ("cap", "acceleration")
                            or key in ("second", "period") and mode not in TRACKING
                            or key == "acceleration" and mode not in SPEED
                            or key in ("kp", "kd") and mode not in POSITION
@@ -526,6 +891,8 @@ class FawDynoPanel(ttk.Frame):
             self.status.set(self._status_text(self.status_key))
         self._render_timing()
         self._show_speed_trace(time.monotonic())
+        self.graph.refresh_texts()
+        self.graph.refresh()
         self._enabled_state()
 
     def _enabled_state(self):
@@ -549,7 +916,12 @@ class FawDynoPanel(ttk.Frame):
         for key, entry in self.entries.items():
             editable = not busy or (live_target and key == "target")
             entry.configure(state="normal" if editable else "disabled")
+        for widget in (self.steps_speed_entry, self.steps_duration_entry, self.step_add_button,
+                       *self.step_buttons.values()):
+            widget.configure(state="disabled" if busy else "normal")
         blocked = busy or ((pulse or self._high_limit()) and not self.confirmed.get())
+        if self.mode == SPEED_STEP and not self._steps_valid:
+            blocked = True
         self.buttons["start"].configure(state="disabled" if blocked else "normal")
         self.buttons["export"].configure(state="normal" if self.rows and not busy else "disabled")
         self.buttons["diagnostics"].configure(state="normal" if self.report and not busy else "disabled")
@@ -614,7 +986,8 @@ class FawDynoPanel(ttk.Frame):
 
     def _begin_report(self):
         mode = self.mode
-        keys = ["target", "duration", "overload_speed" if mode == OVERLOAD else "cap"]
+        keys = ["cap"] if mode == SPEED_STEP else [
+            "target", "duration", "overload_speed" if mode == OVERLOAD else "cap"]
         if mode in TRACKING:
             keys.extend(("second", "period"))
         if mode in SPEED:
@@ -645,6 +1018,12 @@ class FawDynoPanel(ttk.Frame):
             "can_node_id": None, "can_host_id": None, "firmware_protocol_0x7040": None,
             "last_rs485_identity_before_start": list(self.firmware_lines.values()),
         }
+        if mode == SPEED_STEP:
+            self.report.update(
+                speed_step_count=len(self.steps),
+                speed_step_total_s=math.fsum(duration for _, duration in self.steps),
+                speed_steps=[dict(step=index, motor_rpm=rpm, duration_s=duration)
+                             for index, (rpm, duration) in enumerate(self.steps, 1)])
         if self._high_limit():
             self.report.update(high_current=True, interlocks_confirmed=self.confirmed.get(),
                                run_mode=0x42 if mode == "speed" else HIGH_MODES[mode],
@@ -730,6 +1109,10 @@ class FawDynoPanel(ttk.Frame):
         self.timing.set("")
         self.quality.set("")
         self.status_label.configure(foreground="")
+        if self.mode == SPEED_STEP and self.step_error:
+            self._end_report(self.step_error)
+            self._report(self.step_error, "error")
+            return
         if not self.ready():
             self._end_report("cannot")
             self._report("cannot", "error")
@@ -770,6 +1153,15 @@ class FawDynoPanel(ttk.Frame):
             return
         try:
             value = self._input
+            if self.mode == SPEED_STEP:
+                acceleration = value("acceleration")
+                steps = validate_speed_steps(self.steps, self.motor, acceleration)
+                total = math.fsum(duration for _, duration in steps)
+                profile = TestProfile(SPEED_STEP, 0, 0, 1, total, peak_cap, acceleration, 0, 0,
+                                      self.motor, steps=steps)
+                session = DynoSession(self.transport(), profile, time.monotonic())
+                self._begin_session(session)
+                return
             if high and self.mode == "speed":
                 profile = SpeedOverloadProfile(self._high_speed_target(), cap, value("duration"),
                                                value("acceleration"), self.motor)
@@ -818,6 +1210,7 @@ class FawDynoPanel(ttk.Frame):
         self.report["setup_events"] = session.setup_events
         self.rows = []
         self.report_rows = self.rows
+        self.graph.clear()
         self.report["can_node_id"] = self.session.node
         self.report["can_host_id"] = self.session.host
         self.values.set("—")
@@ -913,6 +1306,10 @@ class FawDynoPanel(ttk.Frame):
             self.last_perf_sequence = data["snapshot_seq"]
         return (data,)
 
+    def _refresh_graph(self):
+        self._graph_pending = False
+        self.graph.refresh()
+
     def _tick(self):
         self.timer_id = None
         session = self.session
@@ -923,6 +1320,9 @@ class FawDynoPanel(ttk.Frame):
             complete = session.tick(now)
             pulse = isinstance(session, OverloadSession)
             final = complete and session.final_position is not None
+            if session.profile.mode == SPEED_STEP and session.start_time is not None and (
+                    complete or now >= self.next_sample):
+                self._render_step_progress(session, now - session.start_time)
             if complete and not final and not pulse:
                 self.finish("done")
                 return
@@ -964,6 +1364,10 @@ class FawDynoPanel(ttk.Frame):
                     "—" if v is None else f"{v:.3f} A" for v in rms) +
                     "   ·   " + self._t("temperature_max") + " " + temperature)
                 self._show_sample(self.rows[-1])
+                # Render outside the command refresh path, coalescing busy UI frames.
+                if not self._graph_pending:
+                    self._graph_pending = True
+                    self.after_idle(self._refresh_graph)
                 if self.on_sample:
                     self.on_sample()
                 self.next_sample = now + 0.1
