@@ -7,7 +7,7 @@ the official RS04 wire ranges.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import struct
 from typing import Final
 
@@ -40,6 +40,8 @@ MODE_MOTOR: Final = 2
 class CanFrame:
     arbitration_id: int
     data: bytes
+    # Local receipt time, never part of the CAN payload or frame identity.
+    received_at: float | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0 <= self.arbitration_id <= CAN_ID_MASK:

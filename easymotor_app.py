@@ -16,6 +16,7 @@ import time
 import tkinter as tk
 from easymotor import fault_codes
 from datetime import datetime
+from functools import cached_property
 from itertools import islice
 from pathlib import Path
 from tkinter import messagebox as tk_messagebox, ttk
@@ -33,6 +34,7 @@ from easymotor.branding import apply_window_icon, configure_windows_app_id
 from easymotor.controllers import WaveformStore
 from easymotor.features.can_parameters import CanParameterPanel
 from easymotor.features.faw_dyno import FawDynoPanel
+from easymotor.features.fault_recovery import FaultRecovery
 from easymotor.features.speed_pi import SpeedPIPanel
 from easymotor.features.torque_calibration import TorqueCalibration
 from easymotor.features.mit_bench import MitBenchPanel
@@ -424,6 +426,17 @@ def format_torque_error(error_code: int) -> str:
 class EasyMotorApp(tk.Tk):
     can_units = CanUnits.ENGINEERING
 
+    @cached_property
+    def fault_recovery(self) -> FaultRecovery:
+        return FaultRecovery(self)
+
+    def _fault_locked(self) -> bool:
+        return bool(vars(self).get("can_fault_latched") or vars(self).get("mci_state") in (10, 11))
+
+    def _require_no_fault(self) -> None:
+        if self._fault_locked():
+            raise RuntimeError(self.fault_recovery.text("latched"))
+
     def _unit_choices(self):
         engineering = "Engineering" if self.language_var.get() == "en" else "工程单位"
         self.units_combo.configure(values=(engineering + " (°, rpm, rpm/s)", "SI (rad, rad/s, rad/s²)"))
@@ -646,6 +659,11 @@ class EasyMotorApp(tk.Tk):
         self.fault_button = ttk.Button(footer, command=self.open_fault_codes,
                                        text="Fault lookup" if self.language_var.get() == "en" else "故障码查询")
         self.fault_button.pack(side=tk.LEFT, padx=6)
+        self.clear_fault_button = ttk.Button(footer, command=self.fault_recovery.request,
+                                             text=self.fault_recovery.text("button"), state=tk.DISABLED)
+        self.clear_fault_button.pack(side=tk.LEFT)
+        self.fault_status = ttk.Label(footer, wraplength=350)
+        self.fault_status.pack(side=tk.LEFT, padx=8)
         self.dyno_stop_button = ttk.Button(footer, command=self.stop_motor)
         ttk.Label(
             footer,
@@ -1346,7 +1364,7 @@ class EasyMotorApp(tk.Tk):
         self._render_can_connection_text()
 
     def start_demo_run(self, direction: int, speed_rpm: int, continuous: bool) -> None:
-        if self._firmware_active() or self._drive_setup_busy():
+        if self._fault_locked() or self._firmware_active() or self._drive_setup_busy():
             return
         other_active = bool(
             self._dyno_active()
@@ -1399,7 +1417,7 @@ class EasyMotorApp(tk.Tk):
 
     def start_interactive_demo(self, mode_name: str) -> None:
         """Start one of the host-side 100 Hz MIT interaction models."""
-        if self._firmware_active() or self._drive_setup_busy():
+        if self._fault_locked() or self._firmware_active() or self._drive_setup_busy():
             return
         try:
             mode = InteractiveDemoMode(mode_name)
@@ -1517,6 +1535,8 @@ class EasyMotorApp(tk.Tk):
             text = self.firmware_panel.text("working")
         elif self.stop_pending:
             text = tr(language, "stopping")
+        elif self._fault_locked():
+            text = self.fault_recovery.text("latched")
         elif self._dyno_active():
             text = FAW_DYNO_TEXT["dyno_busy"][int(language == "en")]
         elif self.start_waiting or self.demo_service.phase == DemoPhase.PREPARING:
@@ -1555,6 +1575,7 @@ class EasyMotorApp(tk.Tk):
                     or self._firmware_active() or self._drive_setup_busy())
         run_enabled = bool(
             self.connected
+            and not self._fault_locked()
             and self.mci_state in (0, 6)
             and (self.active_interface != "can" or self.can_uid is not None)
             and not activity
@@ -1609,6 +1630,7 @@ class EasyMotorApp(tk.Tk):
         if "firmware_panel" in vars(self):
             self.firmware_panel.refresh_state()
         if "dyno_stop_button" in vars(self):
+            self.fault_recovery.render()
             dyno_active = self._dyno_active()
             if dyno_active:
                 self.dyno_stop_button.configure(text=FAW_DYNO_TEXT["dyno_stop"][int(language == "en")])
@@ -1621,6 +1643,8 @@ class EasyMotorApp(tk.Tk):
                     button.state(["disabled"])
                 elif action == "disable":
                     button.state(["!disabled"])
+                elif self._fault_locked() and action != "query":
+                    button.state(["disabled"])
                 else:
                     button.state(["disabled"] if dyno_active or self.stop_pending or self._drive_setup_busy()
                                  else ["!disabled"])
@@ -1887,6 +1911,7 @@ class EasyMotorApp(tk.Tk):
         # The official factory ID is probed first; the detector can scan all
         # legal IDs without changing the active motion target.
         transport = UsbCanMotorTransport(self.rx_queue, node_id=0x7F, listen_only=self.listen_only_var.get())
+        self._can_session_started = time.monotonic()
         try:
             transport.connect(port)
             if not transport.listen_only:
@@ -1898,8 +1923,7 @@ class EasyMotorApp(tk.Tk):
         self.can_transport = transport
         self.connected = True
         self.active_interface = "can"
-        self.can_fault_latched = False
-        self.mci_state = None
+        self.fault_recovery.reset_session()
         self.can_uid = None
         self.rotor_alignment_valid = None
         self.mit_bench_panel.set_alignment_valid(None)
@@ -2001,8 +2025,9 @@ class EasyMotorApp(tk.Tk):
         self.can_uid = None
         self.rotor_alignment_valid = None
         self.mit_bench_panel.set_alignment_valid(None)
-        self.can_fault_latched = False
-        self.mci_state = None
+        self.fault_recovery.reset_session()
+        self._can_session_started = time.monotonic()
+        self.can_feedback_var.set("CAN Type 2 反馈：等待设备枚举")
         self.can_device_var.set("CAN ID: detecting...")
         self._append_log(
             "event", "CAN device detection started (Type 0 read-only scan).\n", "can"
@@ -2043,6 +2068,7 @@ class EasyMotorApp(tk.Tk):
         )
 
     def _disconnect_can(self) -> None:
+        self.fault_recovery.cancel()
         self._firmware_waiting_target = None
         firmware_active = self._firmware_active()
         if "firmware_panel" in vars(self):
@@ -2089,6 +2115,7 @@ class EasyMotorApp(tk.Tk):
                 pass
             can_transport.close()
         self.connected = False
+        self.can_uid = None
         self.can_enumeration_generation += 1
         self.can_enumeration_guidance_shown = False
         self.can_detection_active = False
@@ -2115,8 +2142,7 @@ class EasyMotorApp(tk.Tk):
         self._rt_last_adc = None
         self.freq_var.set("PWM/FOC: 未知")
         self.connection_var.set(tr(self.language_var.get(), "not_connected"))
-        self.can_fault_latched = False
-        self.mci_state = None
+        self.fault_recovery.reset_session()
         self.state_var.set("MCI: 未知")
         self.can_feedback_var.set("CAN Type 2 反馈：尚未收到")
         self.board_temperature_c = None
@@ -2135,6 +2161,8 @@ class EasyMotorApp(tk.Tk):
         connection = self.serial_port
         if connection is None:
             return
+        self.fault_recovery.cancel()
+        self.fault_recovery.serial_mci = None
         if self.encoder_debug_active:
             self.send_command("encdbg stop", quiet=True)
         if self.encoder_debug_printing:
@@ -2302,7 +2330,8 @@ class EasyMotorApp(tk.Tk):
                 elif kind == "can_tx":
                     self._append_log("tx", f"CAN TX {format_frame(payload)}\n", "can")
                 elif kind == "can_frame":
-                    self._handle_can_frame(payload)
+                    if self.can_transport is not None:
+                        self._handle_can_frame(payload)
                 elif kind == "can_error":
                     self._append_log("error", f"USB-CAN error: {payload}\n", "can")
                     if self.connected and self.active_interface == "can":
@@ -2364,17 +2393,28 @@ class EasyMotorApp(tk.Tk):
         self.after(next_interval, self._process_rx_queue)
 
     def _handle_can_frame(self, frame: CanFrame) -> None:
+        if frame.received_at is not None and frame.received_at < vars(self).get("_can_session_started", 0):
+            return
         if getattr(vars(self).get("can_transport"), "listen_only", False) is True:
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             return
         if self._firmware_active():
             return
+        kind, source, destination = split_id(frame.arbitration_id)
+        link = vars(self).get("can_transport")
+        if kind in (2, 21) and link is not None:
+            if destination != getattr(link, "host_id", 0xFD):
+                return
+            if vars(self).get("can_uid", 0) is None:
+                self.fault_recovery.observe_discovery(frame)
+                return
+            if (source & 0xFF) != link.node_id:
+                return
         panel = vars(self).get("faw_dyno")
         if panel is not None and getattr(panel, "_diag_pending", None) and panel.receive_diag(frame):
             return
         if self._dyno_active():
             session = self.faw_dyno.session
-            kind, source, target = split_id(frame.arbitration_id)
             if kind in (0, 2, 17, 21) and (source & 255) != session.node:
                 return
             if kind == 0:
@@ -2393,8 +2433,7 @@ class EasyMotorApp(tk.Tk):
             self._append_log("rx", f"CAN RX {format_frame(frame)}\n", "can")
             return
         # Accept identity and profile replies only from the enumerated motor.
-        transport = self.can_transport if (frame.arbitration_id >> 24) in (17, 31) else None
-        kind, source, destination = split_id(frame.arbitration_id)
+        transport = link if kind in (17, 31) else None
         if transport is not None and kind == 31 and len(frame.data) == 8:
             from easymotor.services.firmware_update import APP, HELLO, HOST_ID, format_version
             if (destination == HOST_ID and source == (HELLO << 8 | transport.node_id)
@@ -2446,7 +2485,8 @@ class EasyMotorApp(tk.Tk):
                     "event", f"CAN ID verified: {pending_change[0]} -> {node_id}.\n"
                 )
             if (self.can_uid is not None and pending_change is None
-                    and self.can_transport is not None and node_id != self.can_transport.node_id):
+                    and self.can_transport is not None
+                    and (node_id != self.can_transport.node_id or uid != self.can_uid)):
                 return
             first_detection = self.can_uid is None
             if self.can_uid != uid and "profile_kt_source" in vars(self):
@@ -2468,6 +2508,7 @@ class EasyMotorApp(tk.Tk):
                     "event", f"CAN device detected at node {node_id}.\n"
                 )
             if first_detection:
+                self.fault_recovery.select(uid, node_id)
                 self.can_enumeration_generation += 1
                 self._append_log("event", f"CAN node {node_id} UID=0x{uid:016X}\n", "can")
                 transport = self.can_transport
@@ -2481,13 +2522,14 @@ class EasyMotorApp(tk.Tk):
                         # continuous 100 Hz uplink that can starve downlink
                         # commands in some serial USB-CAN adapters.
                         transport.set_active_report(False)
+                        self.can_active_report_enabled = False
+                        transport.query_status()
                         self.board_app_version.set("App firmware: —")
                         transport.send(build_parameter_read(0x7054, node_id, transport.host_id))
                         # Older CAN-boot applications expose their image version via HELLO.
                         from easymotor.services.firmware_update import HELLO, HOST_ID
                         if transport.host_id == HOST_ID:
                             transport.send(CanFrame((30 << 24) | (HELLO << 16) | (HOST_ID << 8) | node_id, bytes(8)))
-                        self.can_active_report_enabled = False
                     except (serial.SerialException, OSError, RuntimeError) as exc:
                         self._append_log("error", f"USB-CAN report setup failed: {exc}\n", "can")
             if pending_change is not None and self.can_transport is not None:
@@ -2549,6 +2591,8 @@ class EasyMotorApp(tk.Tk):
             # before the stop decision. A MOTOR feedback itself also indicates
             # activity even when no earlier RUN feedback was received.
             motor_was_active = self._motor_activity_active() or feedback.mode == MODE_MOTOR
+            if not feedback.faults:
+                self.fault_recovery.receive(feedback, frame.received_at)
             self._apply_can_motor_state(feedback.mode, feedback.faults)
             if not feedback.faults and not self.can_fault_latched:
                 self.fault_announced = False
@@ -2615,8 +2659,9 @@ class EasyMotorApp(tk.Tk):
         fault = parse_fault_report(frame)
         if fault is not None:
             motor_was_active = self._motor_activity_active()
+            self.fault_recovery.type21 = fault.fault
             if fault.fault:
-                self.can_fault_latched = True
+                self.fault_recovery.record("CAN Type 21", fault.fault)
                 self.mci_state = 10
             self._append_log(
                 "error" if fault.fault else "event",
@@ -2624,22 +2669,33 @@ class EasyMotorApp(tk.Tk):
             )
             if fault.fault and motor_was_active and not self.stop_pending:
                 self.stop_motor()
+            self._update_control_state()
             if fault.fault:
-                self._update_control_state()
                 self.report_fault_code("CAN Type 21", fault.fault, motor_was_active)
 
     def _apply_can_motor_state(self, mode: int, faults: int) -> None:
         # RESET describes the protocol mode, not an assertion of healthy IDLE.
-        self.can_fault_latched = bool(faults) or self.__dict__.get("can_fault_latched", False)
-        self.mci_state = 10 if self.can_fault_latched else {
+        if faults:
+            self.fault_recovery.record("CAN Type 2", faults)
+        self.mci_state = 10 if vars(self).get("can_fault_latched") else {
             MODE_RESET: 0, MODE_CALIBRATING: 2, MODE_MOTOR: 6
         }.get(mode)
 
     def _parse_status_line(self, line: str) -> None:
         self._parse_encoder_debug_line(line)
         if "STM32G564REZ3 boot" in line:
-            self.can_fault_latched = False
-            self.mci_state = None
+            self.fault_recovery.cancel()
+            self.fault_recovery.serial_mci = None
+            if vars(self).get("connected") and self._motor_activity_active() and not self.stop_pending:
+                self.stop_motor()
+            self.mci_state = 10 if vars(self).get("can_fault_latched") else None
+            self._last_can_feedback = None
+            if vars(self).get("connected") and self._parameter_connection_ready():
+                try:
+                    self.can_transport.query_status()
+                except (ValueError, OSError, RuntimeError) as exc:
+                    self._append_log("error", f"CAN status after boot: {exc}\n", "can")
+            self._update_control_state()
         if self.telemetry_model.parse_line(line):
             self.cpu_load_var.set(self._format_cpu_load())
             self.encoder_models_var.set(self._format_encoder_models())
@@ -2647,14 +2703,27 @@ class EasyMotorApp(tk.Tk):
         match = re.search(r"(?:TORQUE_CMD.*|\bRT\b.*|\bFAULT_ALIVE\b.*)\bmci=(\d+)", line)
         if match:
             previous_mci_state = self.mci_state
-            self.mci_state = int(match.group(1))
-            if self.mci_state in (10, 11):
-                self.can_fault_latched = True
+            raw_mci = int(match.group(1))
+            self.fault_recovery.serial_mci = raw_mci
+            if raw_mci != 0 and self.fault_recovery.check:
+                self.fault_recovery.cancel()
+                self.fault_recovery.result = "serial"
+            if raw_mci in (10, 11):
+                active = vars(self).get("connected") and self._motor_activity_active()
+                self.fault_recovery.record("RS485 MCI", raw_mci)
+                self.mci_state = raw_mci
+                if active and not self.stop_pending and not vars(self).get("encoder_debug_stopping"):
+                    self.stop_motor()
+                elif (not vars(self).get("connected") and vars(self).get("encoder_debug_active")
+                      and not vars(self).get("encoder_debug_stopping")):
+                    self._stop_encoder_debug()
             elif self.__dict__.get("can_fault_latched", False):
                 self.mci_state = 10
+            else:
+                self.mci_state = raw_mci
             name = MCI_NAMES.get(self.mci_state, "其他")
             self.state_var.set(f"MCI: {self.mci_state} ({name})")
-            self.rs485_state_var.set(f"RS485 MCI: {self.mci_state} ({name})")
+            self.rs485_state_var.set(f"RS485 MCI: {raw_mci} ({MCI_NAMES.get(raw_mci, '其他')})")
             if (
                 self.mci_state == 0
                 and previous_mci_state not in (None, 0)
@@ -2985,7 +3054,8 @@ class EasyMotorApp(tk.Tk):
             quick_stop.configure(state=tk.NORMAL if stop_enabled else tk.DISABLED)
         if self.__dict__.get("encoder_debug_popup") is not None:
             self.encoder_debug_start_button.configure(
-                state=tk.NORMAL if available and not active and not faulted and not self.streaming else tk.DISABLED
+                state=tk.NORMAL if available and not self._fault_locked() and not active
+                and not faulted and not self.streaming else tk.DISABLED
             )
             self.encoder_debug_stop_button.configure(state=tk.NORMAL if stop_enabled else tk.DISABLED)
             self.encoder_debug_speed_entry.configure(state=tk.DISABLED if active else tk.NORMAL)
@@ -3044,7 +3114,7 @@ class EasyMotorApp(tk.Tk):
             self.after(100, lambda: self._encoder_debug_keepalive_tick(generation))
 
     def _start_encoder_debug(self) -> None:
-        if self._firmware_active():
+        if self._fault_locked() or self._firmware_active():
             return
         if self.serial_port is None:
             messagebox.showwarning("Encoder debug", "Connect RS485 Debug first.", parent=self)
@@ -3995,6 +4065,10 @@ class EasyMotorApp(tk.Tk):
         self.after(WAVE_REDRAW_INTERVAL_MS, self._wave_redraw)
 
     def start_motor(self) -> bool:
+        if self._fault_locked():
+            reason = self.fault_recovery.text("latched")
+            self._append_log("error", reason + "\n", "can")
+            return False
         if self._drive_setup_busy():
             self._operation_log("error", "Enable blocked during drive setup.\n")
             return False
@@ -4005,8 +4079,9 @@ class EasyMotorApp(tk.Tk):
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             self._append_log("error", "Stop encoder diagnostics before CAN motion.\n")
             return False
-        if self.can_transport is None:
-            self._operation_log("error", "Enable blocked: CAN transport disconnected.")
+        if (not self._parameter_connection_ready() or self.stop_pending
+                or self.can_detection_active or self.can_node_change_pending is not None):
+            self._operation_log("error", "Enable blocked: target not ready.")
             return False
         try:
             # Type 3 initially reports CALI. Temporarily enable Type 24 so
@@ -4045,6 +4120,9 @@ class EasyMotorApp(tk.Tk):
 
     def _poll_start_sequence(self) -> None:
         if not self.start_waiting:
+            return
+        if self._fault_locked():
+            self.stop_motor()
             return
         if (
             self.active_interface == "can"
@@ -4123,7 +4201,7 @@ class EasyMotorApp(tk.Tk):
             return
 
     def send_speed(self, value: int) -> bool:
-        if self._dyno_active():
+        if self._fault_locked() or self._dyno_active():
             return False
         if (self.can_transport is None or self.__dict__.get("encoder_debug_active", False)
                 or self.__dict__.get("encoder_debug_faulted", False)
@@ -4215,13 +4293,14 @@ class EasyMotorApp(tk.Tk):
         self.after(20, self._pulse_watchdog_tick)
 
     def _mit_set_zero(self) -> None:
+        self._require_no_fault()
         transport = self.can_transport
         if transport is None or not self._parameter_connection_ready():
             raise RuntimeError("CAN is not connected and enumerated")
         if self.mci_state != 0 or self._motor_activity_active():
             raise RuntimeError("motor must be IDLE before setting the joint zero")
         transport.set_zero()
-        transport.send(build_parameter_read(0x7029))
+        transport.send(build_parameter_read(0x7029, transport.node_id, transport.host_id))
         self._append_log(
             "event",
             "RS04 Type 6 sent; waiting for zero-position Type 2 feedback "
@@ -4240,6 +4319,7 @@ class EasyMotorApp(tk.Tk):
         self._operation_log("tx", "Status query sent.\n")
 
     def _mit_send_once(self, command: MitCommand) -> None:
+        self._require_no_fault()
         if self._dyno_active():
             raise RuntimeError("Stop the FAW dynamometer test first")
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
@@ -4272,6 +4352,7 @@ class EasyMotorApp(tk.Tk):
         self._send_mit_single_frame(command)
 
     def _send_mit_single_frame(self, command: MitCommand) -> None:
+        self._require_no_fault()
         if (self.__dict__.get("encoder_debug_active", False) or self.__dict__.get("encoder_debug_faulted", False)
                 or self.__dict__.get("encoder_debug_sync_mode") is not None):
             raise RuntimeError("stop encoder diagnostics before CAN motion")
@@ -4292,6 +4373,7 @@ class EasyMotorApp(tk.Tk):
             self.stop_motor()
 
     def _mit_start_hold(self, command: MitCommand) -> None:
+        self._require_no_fault()
         if self._drive_setup_busy():
             raise RuntimeError("Wait for drive setup to finish")
         if self._dyno_active():
@@ -4348,6 +4430,9 @@ class EasyMotorApp(tk.Tk):
             parent=self,
         ):
             return
+        if (self._fault_locked() or self.mci_state != 0 or self._motor_activity_active()
+                or self.can_transport is not transport or not self._parameter_connection_ready()):
+            return
         self.can_enumeration_generation += 1
         self.can_detection_active = False
         self.can_detection_generation += 1
@@ -4356,8 +4441,7 @@ class EasyMotorApp(tk.Tk):
         self.can_node_change_pending = (old_id, node_id)
         old_uid = self.can_uid
         self.can_uid = None
-        self.can_fault_latched = False
-        self.mci_state = None
+        self.fault_recovery.reset_session()
         self.can_device_var.set(
             f"CAN ID: verifying {old_id} -> {node_id}..."
         )
@@ -4418,6 +4502,7 @@ class EasyMotorApp(tk.Tk):
         self._render_demo_view()
 
     def stop_motor(self) -> None:
+        self.fault_recovery.cancel()
         if "torque_calibration" in vars(self) and self.torque_calibration.busy:
             self.torque_calibration.cancel("io")
         if self._firmware_active():
@@ -4471,8 +4556,14 @@ class EasyMotorApp(tk.Tk):
             return
         if self.mci_state in (10, 11) or self.__dict__.get("can_fault_latched", False):
             self.stop_pending = False
-            self._append_log("error", "Motor fault latched; IDLE not confirmed. Reset required.\n")
-            self._operation_log("error", "Fault latched; reset required.\n")
+            if vars(self).get("can_active_report_enabled") and self.can_transport is not None:
+                try:
+                    self.can_transport.set_active_report(False)
+                    self.can_active_report_enabled = False
+                except (OSError, RuntimeError) as exc:
+                    self._append_log("error", f"USB-CAN report disable failed: {exc}\n", "can")
+            self._append_log("error", self.fault_recovery.text("latched") + "\n")
+            self._operation_log("error", "Fault latched. IDLE not confirmed. Drive reset required if the fault persists.\n")
             self._update_control_state()
             return
         if self.can_stop_reset_seen and self.mci_state == 0 and time.monotonic() >= self.can_stop_not_before:
@@ -4680,6 +4771,7 @@ class EasyMotorApp(tk.Tk):
     def _parameter_operation_idle(self) -> bool:
         return bool(
             self.mci_state == 0
+            and not self._fault_locked()
             and not self._motor_activity_active()
             and not self.stop_pending
         )
@@ -4802,6 +4894,9 @@ class EasyMotorApp(tk.Tk):
         self.profile_shunt.set(f"{shunt:g}")
 
     def _save_drive_profile(self) -> None:
+        if self._fault_locked():
+            self.profile_status.set(self.fault_recovery.text("latched"))
+            return
         base = self.profile_values.get(0x7052)
         choice = self.profile_policy.current()
         if not self._parameter_connection_ready() or base is None or choice < 0 or (base >> 28 != 3 and base >> 24 not in (1, 2)):

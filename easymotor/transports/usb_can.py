@@ -280,10 +280,9 @@ class UsbCanMotorTransport:
                              or (cid >> 16 == 0 and target in (channel.host, 0xfe)))):
                         channel.replies.put(frame)
                     continue
-                feedback = parse_feedback(frame)
-                if feedback is not None:
-                    self._last_feedback_time = time.monotonic()
+                received_at = time.monotonic()
+                feedback = parse_feedback(frame, self.host_id)
+                if feedback is not None and feedback.node_id == self.node_id:
                     self._last_feedback_mode = feedback.mode
-                    if feedback.node_id == self.node_id:
-                        self.node_feedback_received_at = self._last_feedback_time
-                self.event_queue.put(("can_frame", frame))
+                    self._last_feedback_time = self.node_feedback_received_at = received_at
+                self.event_queue.put(("can_frame", CanFrame(frame.arbitration_id, frame.data, received_at)))

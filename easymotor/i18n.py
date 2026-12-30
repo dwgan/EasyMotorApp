@@ -1157,6 +1157,35 @@ def has_han(text: str) -> bool:
     return _HAN_RE.search(text) is not None
 
 
+FAULT_RECOVERY_TEXT: Final = {
+    "button": ("清除故障", "Clear fault"),
+    "latched": ("故障已锁存，请停机排查后点击「清除故障」",
+                "Fault latched. Stop, resolve the cause and select Clear fault."),
+    "locked": ("已锁存", "Latched"),
+    "live": ("当前", "Live"),
+    "history": ("上次故障", "Last fault"),
+    "checking": ("正在核对停机反馈…", "Checking standstill…"),
+    "confirm": ("请确认 CAN ID {node} 的电机已停稳，故障原因已排除，驱动器已解除故障或完成复位。\n\n"
+                "将读取两次状态，仅清除上位机锁存。不会清除驱动器故障，也不会自动使能。",
+                "Confirm that motor {node} is stationary, the cause has been resolved and the drive "
+                "fault has been cleared or the drive reset.\n\n"
+                "Two status checks will run. Only the host latch will be cleared. "
+                "EasyMotor will not enable the motor."),
+    "busy": ("请先停止电机，结束其他操作并确认已连接目标电机。",
+             "Stop the motor, finish other operations and verify the CAN connection."),
+    "type21": ("最近的 Type 21 故障字仍为 0x{word:08X}。请先处理驱动器故障。若已复位且固件不回报清零帧，请重新检测 CAN ID 后再确认。",
+               "Latest Type 21 fault is 0x{word:08X}. Resolve the drive fault first. If a reset produces no clear frame, detect CAN ID again after the reset and confirm."),
+    "serial": ("RS485 仍报告非空闲状态，请先确认驱动器已停机并解除故障。",
+               "RS485 still reports a non-idle state. Check the drive before clearing."),
+    "changed": ("设备、操作或故障状态已变化，已取消清除。", "Device, operation or fault changed. Clear cancelled."),
+    "new_fault": ("核对期间收到新故障，未清除。", "A new fault prevented clearing."),
+    "unsafe": ("未确认停机，反馈仍有故障、处于运行或转轴未停稳。", "Stop not verified. Check faults, mode and shaft speed."),
+    "timeout": ("未收到新的 Type 2 停机反馈，故障保持锁存。", "No fresh stopped Type 2 feedback. Fault remains latched."),
+    "failed": ("读取电机状态失败，故障保持锁存。", "Status query failed. Fault remains latched."),
+    "done": ("上位机锁存已清除，请按需手动使能。", "Host latch cleared. Enable manually when ready."),
+}
+
+
 FAULT_TABLES = {
     "CAN Type 2": {
         1: ("母线欠压", "Undervoltage"),
